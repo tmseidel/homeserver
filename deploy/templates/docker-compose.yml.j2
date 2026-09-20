@@ -1,0 +1,643 @@
+# homelab docker-compose (rendered by Ansible from deploy/templates/)
+# Project: {{ compose_project }}
+services:
+
+  # =====================================================================
+  #  Pi-hole  —  DNS sinkhole + ad blocking + DHCP for the LAN
+  #  Also hosts the homelab subdomains: every <sub>.<box>.<domain> resolves
+  #  to the box via Pi-hole's static records (pihole.toml [dns] hosts). v6 image: the web
+  #  admin password is set via FTLCONF_webserver_api_password.
+  # =====================================================================
+  pihole:
+    image: pihole/pihole:latest
+    container_name: homelab-pihole
+    restart: unless-stopped
+    # HOST networking, unlike every other service: the DHCP server needs L2 access
+    # to the LAN. In bridge mode dnsmasq has no interface in the LAN subnet (it
+    # refuses the dhcp-range) and DHCP broadcasts never cross the bridge — the
+    # documented fix is host networking or a DHCP relay. Side effects: no compose
+    # DNS name for this container (nginx uses rp_subdomains['dns']) and the web UI
+    # binds the host directly, so its ports move below.
+    network_mode: host
+    cap_add:
+      # Without it dnsmasq aborts at startup with "process is missing required
+      # capability NET_ADMIN" — and takes DNS down with it.
+      - NET_ADMIN
+    environment:
+      TZ: "Europe/Berlin"
+      FTLCONF_webserver_api_password: "{{ pihole_admin_password }}"
+      # 80/443 on the host belong to nginx, so the container's own web UI moves to
+      # the published ports ("o" = optional, "s" = TLS).
+      FTLCONF_webserver_port: "{{ pihole_port_http }}o,{{ pihole_port_https }}os,[::]:{{ pihole_port_http }}o,[::]:{{ pihole_port_https }}os"
+      # Pi-hole's default listening mode LOCAL answers only queries from the
+      # container's own subnets and silently DROPS everything else: the
+      # published 0.0.0.0:53 then times out for every LAN client (no REFUSED,
+      # just a timeout). This box is the LAN's DNS server, so allow all origins.
+      FTLCONF_dns_listeningMode: "all"
+      # Static A records for every service name + the apex, plus the router names
+      # (rp_router_dns_names -> the FRITZ!Box). Pi-hole v6 does not read the v5
+      # "localips" file, and FTLCONF_ array values are SEMICOLON-delimited
+      # (FTL src/config/env.c: `const char delim[] = ";\n"`)
+      # — a JSON array or a comma list arrives as one invalid entry.
+      FTLCONF_dns_hosts: "{{ rp_box_ip }} {{ rp_box_name }}.{{ rp_domain }}{% for n in rp_dns_names %};{{ rp_box_ip }} {{ n }}.{{ rp_box_name }}.{{ rp_domain }}{% endfor %}{% for n in rp_router_dns_names %};{{ pihole_dhcp_router }} {{ n }}{% endfor %}"
+      # The A record above only covers A. `.fritz.box` is also a real public
+      # domain, so the AAAA a dual-stack client asks for would otherwise go to the
+      # public resolvers and come back as a random internet host. The router owns
+      # the zone, so hand it every other query type (and every *.fritz.box name);
+      # the A record still wins for the name itself.
+      FTLCONF_misc_dnsmasq_lines: "server=/fritz.box/{{ pihole_dhcp_router }}"
+{% if pihole_upstream_dns %}
+      FTLCONF_dns_upstreams: "{{ pihole_upstream_dns }}"
+{% endif %}
+      # ---- DHCP: the FRITZ!Box's DHCP is off, this one serves the LAN --------
+      # The client's DNS server comes from this DHCP server, which is what takes
+      # the FRITZ!Box (and its rebind protection) out of the resolution path.
+      FTLCONF_dhcp_active: "{{ pihole_dhcp_active | lower }}"
+      FTLCONF_dhcp_start: "{{ pihole_dhcp_start }}"
+      FTLCONF_dhcp_end: "{{ pihole_dhcp_end }}"
+      FTLCONF_dhcp_router: "{{ pihole_dhcp_router }}"
+      FTLCONF_dhcp_netmask: "{{ pihole_dhcp_netmask }}"
+      FTLCONF_dhcp_leaseTime: "{{ pihole_dhcp_lease_time }}"
+      FTLCONF_dhcp_ipv6: "{{ pihole_dhcp_ipv6 | lower }}"
+{% if pihole_dhcp_static_leases %}
+      # Static leases from group_vars. The box itself is NOT in here: a DHCP
+      # server cannot hand out its own address ("not using configured address ...
+      # in use by the server or relay") — rp_box_ip is static in the host's
+      # netplan instead.
+      FTLCONF_dhcp_hosts: "{{ pihole_dhcp_static_leases | join(';') }}"
+{% endif %}
+    volumes:
+      - {{ homelab_root }}/pihole/etc:/etc/pihole
+      - {{ homelab_root }}/pihole/dns:/etc/dnsmasq.d
+    healthcheck:
+      # /admin/api/health answers 400 without an API session; what matters for a
+      # DNS server is that its own resolver answers.
+      test: ["CMD", "dig", "+short", "+time=2", "+tries=1", "@127.0.0.1", "pi.hole"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  # =====================================================================
+  #  Paperless-ngx  —  document management (web + worker + db + redis)
+  # =====================================================================
+  paperless:
+    image: ghcr.io/paperless-ngx/paperless-ngx:latest
+    container_name: homelab-paperless
+    restart: unless-stopped
+    depends_on:
+      paperless-db:
+        condition: service_healthy
+      paperless-redis:
+        condition: service_started
+    environment:
+      PAPERLESS_CONSUME_DIR: /consume
+      PAPERLESS_DATADIR: /data
+      # Required: without it the container exits with "PAPERLESS_SECRET_KEY is
+      # not set or is the default 'change-me' value".
+      PAPERLESS_SECRET_KEY: "{{ paperless_secret_key }}"
+      PAPERLESS_URL: "{{ paperless_url }}"
+      PAPERLESS_REDIS: redis://paperless-redis:6379
+      PAPERLESS_POSTGRES_PASSWORD: "{{ paperless_postgres_password }}"
+      PAPERLESS_TIME_ZONE: "Europe/Berlin"
+      # AI features stay off: they need an embedding model on its own endpoint
+      # (a chat model answers 501 "does not support embeddings").
+      PAPERLESS_AI_ENABLED: "false"
+    ports:
+      - "{{ bind_addr }}:{{ paperless_port }}:8000"
+    volumes:
+      - {{ homelab_root }}/paperless/data:/data
+      # Drop files into the Samba share's `consume` folder to auto-import:
+      - {{ samba_share_root }}/consume:/consume
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/', timeout=5).status==200 else 1)"]
+      interval: 60s
+      timeout: 15s
+      retries: 5
+      start_period: 120s
+
+  # (No separate worker container: the current paperless-ngx image runs the
+  #  consumer/worker inside the webserver container — `command: [worker]` now
+  #  fails with "/run/s6/basedir/scripts/rc.init: worker: not found".)
+
+  paperless-db:
+    image: postgres:16
+    container_name: homelab-paperless-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "paperless"
+      POSTGRES_USER: "paperless"
+      POSTGRES_PASSWORD: "{{ paperless_postgres_password }}"
+    volumes:
+      - {{ homelab_root }}/paperless/db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U paperless"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  paperless-redis:
+    image: redis:7-alpine
+    container_name: homelab-paperless-redis
+    restart: unless-stopped
+
+  # =====================================================================
+  #  Outline  —  team wiki / knowledge base (app + mongodb)
+  # =====================================================================
+  outline:
+    image: outlinewiki/outline:latest
+    container_name: homelab-outline
+    restart: unless-stopped
+    depends_on:
+      outline-db:
+        condition: service_healthy
+      outline-redis:
+        condition: service_started
+    environment:
+      SECRET_KEY: "{{ outline_secret_key }}"
+      UTILS_SECRET: "{{ outline_utils_secret }}"
+      # Credentials are passed as separate variables on purpose: Ansible masks
+      # the password of any "scheme://user:pass@host" string it writes into a
+      # file (it would be stored as *** and Outline's DB auth would fail).
+      # The current Outline image requires PostgreSQL + Redis — a mongodb://
+      # DSN is rejected at boot by its IsDatabaseUrl validator.
+      DATABASE_HOST: "outline-db"
+      DATABASE_PORT: "5432"
+      DATABASE_NAME: "outline"
+      DATABASE_USER: "outline"
+      DATABASE_PASSWORD: "{{ outline_postgres_password }}"
+      # Local Postgres speaks no SSL; without this Outline exits with
+      # "The database does not support SSL connections".
+      PGSSLMODE: "disable"
+      REDIS_URL: "redis://outline-redis:6379"
+      STORAGE_PATH: "/storage"
+      URL: "{{ outline_app_url }}"
+      DEFAULT_ACCESS: "{{ outline_default_access }}"
+      # Outline's DEFAULT for this flag is "true": the web service then mounts
+      # koa-sslify, whose resolver returns false for a plain-HTTP request (the
+      # app does not terminate TLS and nginx sends X-Forwarded-Proto: http), so
+      # EVERY page answers `301 -> https://<host>/` — and nothing listens on 443
+      # here. That is a dead end, not a warning: the wiki is unreachable over
+      # HTTP. Upstream documents the flag for exactly this shape ("set to false
+      # if you can be sure that SSL is terminated at an external loadbalancer"),
+      # and this stack terminates no TLS at all (README: HTTP only). When a
+      # TLS-terminating proxy is put in front, drop this line again so the
+      # redirect comes back — and add the certificate, or the 301 still leads
+      # nowhere.
+      FORCE_HTTPS: "false"
+{% if outline_smtp_host %}
+      SMTP_HOST: "{{ outline_smtp_host }}"
+      SMTP_PORT: "{{ outline_smtp_port }}"
+      SMTP_USERNAME: "{{ outline_smtp_user }}"
+      SMTP_PASSWORD: "{{ outline_smtp_password }}"
+      SMTP_SENDER: "{{ outline_smtp_sender }}"
+{% endif %}
+    ports:
+      - "{{ bind_addr }}:{{ outline_port }}:3000"
+    volumes:
+      - {{ outline_storage_root }}:/storage
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/_health').then(r=>{if(r.status!==200)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+
+  outline-db:
+    image: postgres:16
+    container_name: homelab-outline-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "outline"
+      POSTGRES_USER: "outline"
+      POSTGRES_PASSWORD: "{{ outline_postgres_password }}"
+    volumes:
+      - {{ homelab_root }}/outline/pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U outline"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  outline-redis:
+    image: redis:7-alpine
+    container_name: homelab-outline-redis
+    restart: unless-stopped
+
+  # =====================================================================
+  #  Authentik  —  identity provider / SSO (server + worker + db + redis)
+  #  First-run: open  {{ authentik_external_url }}/if/flow/initial-setup/
+  # =====================================================================
+  authentik:
+    image: ghcr.io/goauthentik/server:stable
+    container_name: homelab-authentik
+    restart: unless-stopped
+    command: server
+    depends_on:
+      authentik-db:
+        condition: service_healthy
+      authentik-redis:
+        condition: service_started
+    environment:
+      # authentik config nesting is <SECTION>__<KEY>. Its default.yml has a
+      # `redis:` section (host/port/…), so a single URL variable is ignored and
+      # the container retries localhost:6379 forever, never listening on 9000.
+      # (Its /lifecycle/wait_for_db.py builds the URL from these keys.)
+      AUTHENTIK_REDIS__HOST: "authentik-redis"
+      AUTHENTIK_REDIS__PORT: "6379"
+      AUTHENTIK_POSTGRESQL__HOST: "authentik-db"
+      AUTHENTIK_POSTGRESQL__NAME: "authentik"
+      AUTHENTIK_POSTGRESQL__USER: "authentik"
+      AUTHENTIK_POSTGRESQL__PASSWORD: "{{ authentik_postgres_password }}"
+      # Own variable, and at least 50 characters (authentik rejects a short key).
+      AUTHENTIK_SECRET_KEY: "{{ authentik_secret_key }}"
+      AUTHENTIK_HOST: "{{ authentik_external_url }}"
+      AUTHENTIK_INSECURE: "{{ authentik_insecure }}"
+    ports:
+      - "{{ bind_addr }}:{{ authentik_port }}:9000"
+      - "{{ bind_addr }}:{{ authentik_port_https }}:9443"
+    volumes:
+      - {{ homelab_root }}/authentik/media:/media
+      - {{ homelab_root }}/authentik/certs:/certs
+    healthcheck:
+      # /-/health/ does not exist in current authentik (it answers 404); the
+      # shipped `ak healthcheck` command is the supported probe. First boot runs
+      # migrations, hence the generous start_period.
+      test: ["CMD", "ak", "healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 300s
+
+  authentik-worker:
+    image: ghcr.io/goauthentik/server:stable
+    container_name: homelab-authentik-worker
+    restart: unless-stopped
+    command: worker
+    depends_on:
+      authentik:
+        condition: service_healthy
+    environment:
+      # authentik config nesting is <SECTION>__<KEY>. Its default.yml has a
+      # `redis:` section (host/port/…), so a single URL variable is ignored and
+      # the container retries localhost:6379 forever, never listening on 9000.
+      # (Its /lifecycle/wait_for_db.py builds the URL from these keys.)
+      AUTHENTIK_REDIS__HOST: "authentik-redis"
+      AUTHENTIK_REDIS__PORT: "6379"
+      AUTHENTIK_POSTGRESQL__HOST: "authentik-db"
+      AUTHENTIK_POSTGRESQL__NAME: "authentik"
+      AUTHENTIK_POSTGRESQL__USER: "authentik"
+      AUTHENTIK_POSTGRESQL__PASSWORD: "{{ authentik_postgres_password }}"
+      # Own variable, and at least 50 characters (authentik rejects a short key).
+      AUTHENTIK_SECRET_KEY: "{{ authentik_secret_key }}"
+      AUTHENTIK_HOST: "{{ authentik_external_url }}"
+      AUTHENTIK_INSECURE: "{{ authentik_insecure }}"
+    volumes:
+      - {{ homelab_root }}/authentik/media:/media
+      - {{ homelab_root }}/authentik/certs:/certs
+
+  authentik-db:
+    image: postgres:16
+    container_name: homelab-authentik-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "authentik"
+      POSTGRES_USER: "authentik"
+      POSTGRES_PASSWORD: "{{ authentik_postgres_password }}"
+    volumes:
+      - {{ homelab_root }}/authentik/db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U authentik"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  authentik-redis:
+    image: redis:7-alpine
+    container_name: homelab-authentik-redis
+    restart: unless-stopped
+
+  # =====================================================================
+  #  Hermes Agent  —  the agent + gateway
+  #  Data (config, keys, sessions, skills, memories) -> /opt/data volume.
+  #  First-run wizard (one-time, interactive):
+  #    docker run -it --rm -v {{ homelab_root }}/hermes:/opt/data \
+  #      nousresearch/hermes-agent:latest setup
+  # =====================================================================
+  hermes:
+    image: {{ hermes_image }}
+    container_name: homelab-hermes
+    restart: unless-stopped
+    # The image's ENTRYPOINT is a dispatch script that starts s6-overlay
+    # supervision (gateway + optional dashboard); the command tells it what to
+    # run. We do NOT override the entrypoint — that would drop the supervision
+    # layer and lose the crash-restart behavior the docs describe.
+    command: ["hermes", "gateway", "run"]
+    environment:
+      API_SERVER_ENABLED: "{{ hermes_api_enabled }}"
+      API_SERVER_HOST: "{{ hermes_api_host }}"
+      API_SERVER_KEY: "{{ hermes_api_key }}"
+      HERMES_DASHBOARD: "{{ hermes_dashboard }}"
+{% if hermes_model_base_url %}
+      # OpenAI-compatible endpoint for the agent — the documented env override for
+      # a custom endpoint (it wins over Hermes' own .env). The model ID is a
+      # Hermes *setting*, applied below with `hermes config set`.
+      OPENAI_BASE_URL: "{{ hermes_model_base_url }}"
+{% if hermes_model_api_key %}
+      OPENAI_API_KEY: "{{ hermes_model_api_key }}"
+{% endif %}
+{% endif %}
+    ports:
+      - "{{ bind_addr }}:{{ hermes_port_api }}:8642"
+      - "{{ bind_addr }}:{{ hermes_port_dashboard }}:9119"
+    volumes:
+      - {{ hermes_data_dir }}:/opt/data
+
+  # =====================================================================
+  #  Stirling PDF  —  PDF toolkit (merge/split/OCR/convert), web UI on :8080
+  #  PUID/PGID make the bind-mounted state dirs writable for its container
+  #  user; login is ON by default (admin/stirling on first start — change it).
+  # =====================================================================
+  stirling:
+    image: {{ stirling_image }}
+    container_name: homelab-stirling
+    restart: unless-stopped
+    environment:
+      PUID: "{{ stirling_puid }}"
+      PGID: "{{ stirling_pgid }}"
+      SECURITY_ENABLELOGIN: "{{ stirling_enable_login | lower }}"
+      SYSTEM_DEFAULTLOCALE: "{{ stirling_default_locale }}"
+      UI_APPNAME: "{{ stirling_app_name }}"
+      SYSTEM_MAXFILESIZE: "{{ stirling_max_file_size_mb }}"
+      # The survey banner and the "share anonymous stats" flag belong to the
+      # public demo instance, not to a private box.
+      SHOW_SURVEY: "false"
+      SYSTEM_GOOGLEVISIBILITY: "false"
+    ports:
+      - "{{ bind_addr }}:{{ stirling_port }}:8080"
+    volumes:
+      # Settings + its own database, OCR language files, logs. Without a writable
+      # /configs every setting is lost on the next `compose up`.
+      - {{ homelab_root }}/stirling/configs:/configs
+      - {{ homelab_root }}/stirling/tessdata:/usr/share/tessdata
+      - {{ homelab_root }}/stirling/logs:/logs
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/api/v1/info/status | grep -q UP"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  # =====================================================================
+  #  Windmill  —  workflow engine / script runner
+  #  Slim layout: server (UI + API on :8000), workers (run the scripts) and one
+  #  PostgreSQL. Upstream's windmill-extra sidecar (7.6 GB: the editor's LSP —
+  #  the only user of /ws/* — plus the debugger) is deliberately NOT deployed.
+  #  First login: admin@windmill.dev / changeme — change it immediately.
+  # =====================================================================
+{% set wm_db_url = 'postgres://postgres:' ~ windmill_postgres_password ~ '@windmill-db/windmill?sslmode=disable' %}
+  windmill-db:
+    image: postgres:18
+    container_name: homelab-windmill-db
+    restart: unless-stopped
+    # Windmill keeps side databases next to `windmill` and runs parallel queries;
+    # 1g of /dev/shm keeps that from dying on the container's 64m default.
+    shm_size: 1g
+    environment:
+      POSTGRES_DB: "windmill"
+      POSTGRES_USER: "postgres"
+      POSTGRES_PASSWORD: "{{ windmill_postgres_password }}"
+    volumes:
+      # PostgreSQL 18 stores the cluster in a MAJOR-VERSION subdirectory and wants
+      # the PARENT mounted: bind-mounting the pre-18 .../data path makes the image
+      # exit instead of starting (and hides an existing 16 cluster from pg_upgrade).
+      - {{ homelab_root }}/windmill/pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  windmill-server:
+    image: {{ windmill_image }}
+    container_name: homelab-windmill-server
+    restart: unless-stopped
+    # The server runs the schema migrations on boot, so wait for a ready database.
+    depends_on:
+      windmill-db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "{{ wm_db_url }}"
+      MODE: "server"
+      # Webhook URLs, share links and OAuth redirects are built from BASE_URL.
+      BASE_URL: "{{ windmill_base_url }}"
+    ports:
+      - "{{ bind_addr }}:{{ windmill_port }}:8000"
+    volumes:
+      # Shared with the workers: the server serves the job logs written there.
+      - windmill_worker_logs:/tmp/windmill/logs
+
+  windmill-worker:
+    image: {{ windmill_image }}
+    container_name: homelab-windmill-worker
+    restart: unless-stopped
+    # This is where your scripts run. privileged + FAVOR_UNSHARE_PID is upstream's
+    # default: every job gets its own PID namespace, so it cannot read another
+    # job's memory or the worker's environment. Drop both only if you accept
+    # in-process execution (see the security notes in the README).
+    privileged: true
+    depends_on:
+      windmill-db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "{{ wm_db_url }}"
+      MODE: "worker"
+      WORKER_GROUP: "default"
+      FAVOR_UNSHARE_PID: "true"
+    volumes:
+      - windmill_worker_cache:/tmp/windmill/cache
+      - windmill_worker_logs:/tmp/windmill/logs
+    mem_limit: {{ windmill_worker_mem_limit_gib }}g
+
+  windmill-worker-native:
+    image: {{ windmill_image }}
+    container_name: homelab-windmill-worker-native
+    restart: unless-stopped
+    depends_on:
+      windmill-db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "{{ wm_db_url }}"
+      MODE: "worker"
+      # Native jobs (nativets, postgresql, mysql, …) run in-process and are much
+      # lighter than a spawned sandbox, hence their own worker group.
+      WORKER_GROUP: "native"
+      NATIVE_MODE: "true"
+      SLEEP_QUEUE: "200"
+    volumes:
+      - windmill_worker_logs:/tmp/windmill/logs
+    mem_limit: {{ windmill_worker_mem_limit_gib }}g
+
+  # =====================================================================
+  #  Arcane  —  Docker management UI (Portainer alternative)
+  #  Image name is `manager` (project is arcane, image is manager).
+  #  Needs the Docker socket. Optional docker-socket-proxy (arcane_use_socket_proxy)
+  #  gives least-privilege access (no build/secrets/configs/node/swarm).
+  #  First run: open the UI -> create your admin account.
+  # =====================================================================
+{% if arcane_use_socket_proxy %}
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    container_name: homelab-docker-socket-proxy
+    restart: unless-stopped
+    environment:
+      - EVENTS=1
+      - PING=1
+      - VERSION=1
+      - AUTH=0
+      - SECRETS=0
+      - POST=1
+      - BUILD=0
+      - COMMIT=0
+      - CONFIGS=0
+      - CONTAINERS=1
+      - DISTRIBUTION=0
+      - EXEC=1
+      - IMAGES=1
+      - INFO=1
+      - NETWORKS=1
+      - NODES=0
+      - PLUGINS=0
+      - SERVICES=0
+      - SESSION=0
+      - SWARM=0
+      - SYSTEM=0
+      - TASKS=0
+      - VOLUMES=1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+{% endif %}
+  arcane:
+    image: {{ arcane_image }}
+    container_name: homelab-arcane
+    restart: unless-stopped
+{% if arcane_use_socket_proxy %}
+    depends_on:
+      - docker-socket-proxy
+{% endif %}
+    # Host cgroup namespace so Arcane can detect its own container ID
+    # (matters for self-upgrades).
+    cgroup: host
+    environment:
+      APP_URL: "http://container.{{ rp_box_name }}.{{ rp_domain }}"
+      PUID: "{{ arcane_puid }}"
+      PGID: "{{ arcane_pgid }}"
+      ENCRYPTION_KEY: "{{ arcane_encryption_key }}"
+{% if arcane_use_socket_proxy %}
+      DOCKER_HOST: "tcp://docker-socket-proxy:2375"
+{% endif %}
+    ports:
+      - "{{ bind_addr }}:{{ arcane_port }}:3552"
+    # Jinja block tags MUST start in column 0. Ansible renders with
+    # trim_blocks=True: the newline after a block tag is dropped, so an indented
+    # tag leaves its own indentation in front of the NEXT line. Here that merged
+    # the two volume entries into one YAML scalar,
+    #   "/var/run/docker.sock:/var/run/docker.sock - arcane-data:/app/data",
+    # which compose parses as a single bind mount: the socket lands at
+    # "/var/run/docker.sock - arcane-data" and Arcane reports
+    # "dial unix /var/run/docker.sock: connect: no such file or directory".
+    volumes:
+{% if not arcane_use_socket_proxy %}
+      # Direct socket access (single-user box; matches the official quick-start).
+      - /var/run/docker.sock:/var/run/docker.sock
+{% endif %}
+      - arcane-data:/app/data
+{% if arcane_projects_dir %}
+      - {{ arcane_projects_dir }}:/app/data/projects:z
+{% endif %}
+    healthcheck:
+      test: ["CMD", "./arcane", "health", "--timeout", "2s"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # =====================================================================
+  #  nginx  —  reverse proxy, one subdomain per service
+  #  Hosts the apex index (http://<box>.<domain>) and dispatches
+  #  <sub>.<box>.<domain> to the right container (see rp_subdomains).
+  #  DNS for the subdomains comes from Pi-hole (static records).
+  #  NOTE: `share` (Samba) is intentionally NOT proxied here — SMB is not
+  #  HTTP; connect to \\share.<box>.<domain>\\<share> instead.
+  # =====================================================================
+  nginx:
+    image: nginx:stable
+    container_name: homelab-nginx
+    restart: unless-stopped
+    ports:
+      # One mapping per stack: Docker publishes 0.0.0.0 and [::] separately, and
+      # Pi-hole hands out an AAAA for the apex name (its own hostname), so the v6
+      # mapping is not optional — without it that record refuses connections.
+      - "{{ rp_bind_addr }}:{{ rp_http_port }}:80"
+      - "{{ rp_bind_addr_v6 }}:{{ rp_http_port }}:80"
+    volumes:
+      - {{ homelab_root }}/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - {{ homelab_root }}/nginx/index.html:/usr/share/nginx/html/index.html:ro
+    depends_on:
+      - pihole
+      - paperless
+      - outline
+      - authentik
+      - hermes
+      - stirling
+      - windmill-server
+      - arcane
+    healthcheck:
+      test: ["CMD", "nginx", "-t"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+
+  # =====================================================================
+  #  Samba  —  SMB file share (dperson/samba, configured via command args)
+  #  The container runs as root (the share root is mounted from the host, and
+  #  host-side ownership/permissions are set in the playbook — 0777 on the
+  #  share root and its `consume` subfolder).
+  # =====================================================================
+  samba:
+    image: dperson/samba:latest
+    container_name: homelab-samba
+    restart: unless-stopped
+    user: root
+    # -s <name;path;browse;readonly;guest;users;admins;writelist;comment>
+    #   path is the CONTAINER path (/data) where the host share root is mounted.
+    # -u adds the smb user, -w sets the workgroup.
+    #   (The image's -p ownership-fixup flag only runs as non-root; we run as
+    #    root and set host-side ownership in the playbook instead.)
+    command:
+      - -s
+      - "{{ samba_share_name }};{{ samba_share_container_path }};{{ samba_share_browse }};{{ samba_share_readonly }};{{ samba_share_guest }};;;;{{ samba_share_comment }}"
+      - -u
+      - "{{ samba_user }};{{ samba_password }}"
+      - -w
+      - "{{ samba_workgroup }}"
+    ports:
+      - "{{ samba_port }}:445"
+      - "137:137/udp"
+      - "138:138/udp"
+      - "139:139"
+    volumes:
+      - {{ samba_share_root }}:{{ samba_share_container_path }}
+
+# =====================================================================
+#  Top-level named volumes (managed by docker; created automatically).
+# =====================================================================
+volumes:
+  arcane-data:
+  windmill_worker_cache:
+  windmill_worker_logs:

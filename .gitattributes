@@ -1,0 +1,30 @@
+# Line-ending policy.
+#
+# core.autocrlf=true is set on at least one of the machines working on this
+# repo, so a fresh checkout would otherwise write the shell scripts with CRLF —
+# and `bash deploy/bootstrap-sudo.sh` then dies on the trailing \r
+# ("bad interpreter: /usr/bin/env bash^M" or a syntax error in the first line).
+# Attribute-level rules win over core.autocrlf, so what is pinned here is what
+# every clone gets, on Linux and Windows alike.
+#
+# Default: normalise to LF in the index, platform default in the working copy.
+* text=auto
+
+# Must be LF everywhere: they are executed, sourced or parsed on Linux.
+*.sh            text eol=lf
+*.py            text eol=lf
+*.j2            text eol=lf
+*.yml           text eol=lf
+*.yaml          text eol=lf
+inventory       text eol=lf
+*.cfg           text eol=lf
+.gitignore      text eol=lf
+.gitattributes  text eol=lf
+
+# Documentation is edited on Windows as well; keep the CRLF the README uses.
+# (The index still stores LF, so no churn: only the working copy is CRLF.)
+*.md            text eol=crlf
+
+# Binary-ish, never convert.
+*.png binary
+*.jpg binary

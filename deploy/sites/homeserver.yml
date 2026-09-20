@@ -1,0 +1,717 @@
+# =============================================================================
+#  homelab.yml  —  provision the all-Docker homelab
+#
+#  Run from the deploy/ directory:
+#      cd /home/tom/git/homeserver/deploy
+#      ansible-playbook -i inventory sites/homeserver.yml
+#
+#  Everything is idempotent: re-running is safe.
+#
+#  Targets: the box in `inventory` (default 127.0.0.1 = run on the host).
+# =============================================================================
+- name: Provision the homelab server
+  hosts: homeserver
+  become: true
+  vars:
+    # Model file on the host (both docker and native point here).
+
+  pre_tasks:
+    - name: Gather facts
+      ansible.builtin.setup:
+      tags: [always]
+
+
+    - name: Fail early on secrets the containers refuse at boot
+      # | default('') on every lookup: without the vault (fresh clone, missing
+      # secrets.yml) these variables do not exist at all, and an undefined
+      # variable in `that` abort with a template error instead of this message.
+      ansible.builtin.assert:
+        that:
+          # Outline exits with "SECRET_KEY must be exactly 64 hexadecimal
+          # characters" and refuses to start if this is a placeholder.
+          - (outline_secret_key | default('')) is match('^[0-9a-fA-F]{64}$')
+          - (outline_utils_secret | default('')) | length >= 16
+          # Paperless exits when this is unset or 'change-me'.
+          - (paperless_secret_key | default('')) | length >= 32
+          # authentik refuses a key shorter than 50 characters.
+          - (authentik_secret_key | default('')) | length >= 50
+          # Opens the restic repository on the backup share (generate, don't
+          # invent: it is the only thing that makes the snapshots readable).
+          - (restic_password | default('')) | length >= 16
+        fail_msg: >-
+          Container secrets are missing or still placeholders. They live in
+          deploy/group_vars/all/secrets.yml (ansible-vault encrypted, loaded
+          through the vault_password_file in deploy/ansible.cfg) — a plaintext
+          template for that file is deploy/secrets.example.yml.
+          Expected: outline_secret_key (exactly 64 hex chars),
+          outline_utils_secret (>=16), paperless_secret_key (>=32),
+          authentik_secret_key (>=50), restic_password (>=16).
+          Generate each with `openssl rand -hex 32`, then
+          `ansible-vault edit deploy/group_vars/all/secrets.yml`.
+        success_msg: "Container secrets are well-formed."
+
+    - name: Fail early when the box is not at the address every record points at
+      # rp_box_ip is the one address the whole setup hangs off: every Pi-hole
+      # record, every nginx vhost, the Samba share and the DHCP pool are written
+      # against it. A box that comes up somewhere else (DHCP lease, different
+      # netplan) silently breaks all of them, so refuse to run rather than
+      # provision a half-working stack.
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.default_ipv4.address | default('') == rp_box_ip
+        fail_msg: >-
+          This box must use {{ rp_box_ip }}, but its default address is
+          {{ ansible_facts.default_ipv4.address | default('none') }} (interface
+          {{ ansible_facts.default_ipv4.interface | default('unknown') }}).
+          Fix /etc/netplan/*.yaml: dhcp4: false, addresses: [{{ rp_box_ip }}/24],
+          default route via {{ pihole_dhcp_router }} — then `netplan apply`.
+        success_msg: "Box address is {{ rp_box_ip }}, as the records expect."
+
+  tasks:
+    # =====================================================================
+    #  BLOCK 1 — host prerequisites (Docker)
+    # =====================================================================
+    - name: Check whether Docker is already installed
+      ansible.builtin.command: /usr/bin/docker version
+      register: docker_check
+      changed_when: false
+      failed_when: false
+      tags: [docker]
+
+    # docker-ce is NOT in the distro repos — it lives in Docker's own apt
+    # repository. Without the repo + keyring below, apt fails with
+    # "No package matching 'docker-ce' is available".
+    - name: Ensure the apt keyring directory exists
+      when: docker_check.rc != 0
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+      tags: [docker]
+
+    - name: Install the Docker repository prerequisites
+      when: docker_check.rc != 0
+      ansible.builtin.apt:
+        name: [ca-certificates, curl]
+        state: present
+        update_cache: true
+      tags: [docker]
+
+    - name: Fetch Docker's official GPG key
+      when: docker_check.rc != 0
+      ansible.builtin.get_url:
+        url: "https://download.docker.com/linux/{{ ansible_distribution | lower }}/gpg"
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "0644"
+      tags: [docker]
+
+    - name: Add Docker's stable apt repository for this release
+      when: docker_check.rc != 0
+      ansible.builtin.apt_repository:
+        repo: >-
+          deb [signed-by=/etc/apt/keyrings/docker.asc]
+          https://download.docker.com/linux/{{ ansible_distribution | lower }}
+          {{ ansible_distribution_release }} stable
+        filename: docker
+        state: present
+        update_cache: true
+      tags: [docker]
+
+    - name: Install Docker CE (Debian/Ubuntu)
+      when: docker_check.rc != 0
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+        update_cache: true
+      notify: restart docker
+      tags: [docker]
+
+    - name: Add Docker installation user to docker group (no sudo for docker)
+      ansible.builtin.user:
+        name: "{{ ansible_user | default(omit) }}"
+        groups: docker
+        append: true
+      tags: [docker]
+
+
+    - name: Check whether the box's own address is a DHCP lease
+      # This box IS the LAN's DHCP server, and dnsmasq cannot hand out its own
+      # address — a lease would move rp_box_ip (plus every DNS record pointing at
+      # it) as soon as DHCP is served from here. It has to be static in netplan.
+      ansible.builtin.shell: |
+        set -o pipefail
+        ip -4 -o addr show scope global | grep -q dynamic && echo dynamic || echo static
+      register: box_ip_mode
+      changed_when: false
+
+    - name: Warn when the box's address comes from DHCP
+      when: box_ip_mode.stdout == 'dynamic'
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: {{ rp_box_ip }} is a DHCP lease, but this host serves DHCP for
+          the LAN (Pi-hole) and cannot lease its own address — set it statically
+          in /etc/netplan/*.yaml (dhcp4: false, addresses: [{{ rp_box_ip }}/24],
+          default route via {{ pihole_dhcp_router }}), or the address will change
+          on the next renew and every DNS record will point into the void.
+
+    - name: Ensure swap as a safety valve (2GB if none; an OOM must not take the box down)
+      vars:
+        # ansible-core exposes this as swaptotal_mb (there is no ansible_facts.swap).
+        swap_total_mb: "{{ ansible_facts.swaptotal_mb | default(0) }}"
+      ansible.builtin.shell: |
+        set -e
+        [ -f /swapfile ] || fallocate -l 2G /swapfile
+        chmod 600 /swapfile
+        if ! swapon --show | grep -q /swapfile; then
+          mkswap /swapfile
+          swapon /swapfile
+          grep -q 'swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+        fi
+      args:
+        creates: /swapfile
+      when: swap_total_mb | int < 1024
+
+    # =====================================================================
+    #  BLOCK 2 — directories
+    # =====================================================================
+    - name: Create state directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ homelab_root }}"
+        - "{{ compose_dir }}"
+        # samba_share_root (and its consume/ subfolder) is deliberately NOT in
+        # this list: the task further down sets both to 0777 (the Samba
+        # container writes as root, Paperless consumes the folder as non-root).
+        # Listing them here as 0755 would be undone by that task on every run,
+        # so the pair reported a false "changed" forever.
+        - "{{ outline_storage_root }}"
+        - "{{ hermes_data_dir }}"
+        - "{{ homelab_root }}/pihole/etc"
+        - "{{ homelab_root }}/pihole/dns"
+        - "{{ homelab_root }}/paperless/data"
+        - "{{ homelab_root }}/paperless/db"
+        - "{{ homelab_root }}/outline/pgdata"
+        - "{{ homelab_root }}/authentik/media"
+        - "{{ homelab_root }}/authentik/certs"
+        - "{{ homelab_root }}/authentik/db"
+        - "{{ homelab_root }}/windmill/pgdata"
+        - "{{ homelab_root }}/nginx"
+
+    - name: Create Stirling PDF's state directories as its container user
+      # The image runs as PUID/PGID, so the bind-mounted dirs have to belong to
+      # that user — root-owned 0755 dirs leave it unable to write /configs, and
+      # every setting is silently gone after the next restart.
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ stirling_puid }}"
+        group: "{{ stirling_pgid }}"
+        mode: "0775"
+      loop:
+        - "{{ homelab_root }}/stirling"
+        - "{{ homelab_root }}/stirling/configs"
+        - "{{ homelab_root }}/stirling/tessdata"
+        - "{{ homelab_root }}/stirling/logs"
+
+    - name: Make the Samba share root world-writable (container writes as root; Paperless consumes the `consume` subfolder as non-root)
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0777"
+      loop:
+        - "{{ samba_share_root }}"
+        - "{{ samba_share_root }}/consume"
+
+
+    # =====================================================================
+    #  BLOCK 3 — render compose + proxy + DNS configs
+    # =====================================================================
+    - name: Render docker-compose.yml
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../templates/docker-compose.yml.j2"
+        dest: "{{ compose_dir }}/docker-compose.yml"
+        mode: "0644"
+
+    - name: Render the nginx reverse proxy configuration
+      # 0640: the rendered file carries the Arcane API key (the /api/containers
+      # location), so it is no longer world-readable like the rest of the state.
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../templates/nginx.conf.j2"
+        dest: "{{ homelab_root }}/nginx/nginx.conf"
+        owner: root
+        group: root
+        mode: "0640"
+      notify:
+        - restart nginx
+      tags: [proxy]
+
+    - name: Note when no Arcane API key is configured yet
+      # Not a failure: without the key the entry page simply drops its live
+      # status (no location is rendered at all) and stays a link list.
+      when: arcane_api_key | length == 0
+      ansible.builtin.debug:
+        msg: >-
+          arcane_api_key is empty, so no /api/containers location is rendered and
+          the entry page shows 'status unavailable'. Create a key in Arcane
+          (Environments -> Local Docker -> API keys) and set arcane_api_key in
+          deploy/group_vars/all.yml.
+      tags: [proxy, always]
+
+    - name: Render the apex entry page (service cards, links + live container status)
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../templates/nginx-index.html.j2"
+        dest: "{{ homelab_root }}/nginx/index.html"
+        mode: "0644"
+      notify:
+        - restart nginx
+      tags: [proxy]
+
+    - name: Validate the rendered nginx configuration (syntax check)
+      ansible.builtin.shell: |
+        set -e
+        docker image inspect nginx:stable >/dev/null 2>&1 || docker pull nginx:stable
+        docker run --rm \
+          -v {{ homelab_root }}/nginx/nginx.conf:/etc/nginx/nginx.conf:ro \
+          nginx:stable nginx -t
+      register: nginx_test
+      changed_when: false
+      tags: [proxy]
+
+    # =====================================================================
+    #  BLOCK 4 — bring the stack up
+    # =====================================================================
+    - name: Validate the rendered compose file
+      ansible.builtin.command:
+        cmd: docker compose -f {{ compose_dir }}/docker-compose.yml config
+      environment:
+        COMPOSE_PROJECT_NAME: "{{ compose_project }}"
+      register: compose_config
+      changed_when: false
+
+    - name: Assert that Arcane's Docker socket resolves to /var/run/docker.sock
+      # `compose config` happily accepts a FOLDED volume string, i.e. two volume
+      # entries that YAML merged into one scalar because a Jinja block tag was
+      # indented (see templates/docker-compose.yml.j2). The file looks valid and
+      # the mount is broken, so the RESOLVED mount list is checked here instead:
+      # the socket must be mounted when the socket proxy is off, and must not be
+      # when it is on.
+      ansible.builtin.shell: |
+        set -o pipefail
+        docker compose -f {{ compose_dir }}/docker-compose.yml config --format json \
+          | python3 -c "
+        import json, sys
+        services = json.load(sys.stdin)['services']
+        targets = [v.get('target') for v in (services['arcane'].get('volumes') or [])]
+        want = {{ 'True' if not arcane_use_socket_proxy else 'False' }}
+        print('arcane volume targets: ' + ', '.join(map(str, targets)))
+        sys.exit(0 if ('/var/run/docker.sock' in targets) == want else 1)
+        "
+      environment:
+        COMPOSE_PROJECT_NAME: "{{ compose_project }}"
+      register: arcane_socket_check
+      changed_when: false
+      failed_when: false
+
+    - name: Fail with an explanation when the socket mount is wrong
+      when: arcane_socket_check.rc != 0
+      ansible.builtin.fail:
+        msg: >-
+          Arcane's Docker socket mount is not what the template intends
+          ({{ arcane_socket_check.stdout | trim }}). A Jinja block tag indented on
+          its own line merges the following line into the previous one under
+          Ansible's trim_blocks=True, turning two volume entries into one folded
+          bind mount — the socket then lands at a bogus path inside the container
+          and Arcane reports "dial unix /var/run/docker.sock: no such file or
+          directory". Keep every {% raw %}{% %}{% endraw %} tag in column 0 in
+          templates/docker-compose.yml.j2.
+
+    - name: Pull latest images (only when pull_images is true)
+      when: pull_images
+      ansible.builtin.command:
+        cmd: docker compose -f {{ compose_dir }}/docker-compose.yml pull
+      environment:
+        COMPOSE_PROJECT_NAME: "{{ compose_project }}"
+      register: compose_pull
+      # compose writes pull progress to stderr, not stdout.
+      changed_when: "'Pulling' in (compose_pull.stdout ~ compose_pull.stderr) or 'Downloading' in (compose_pull.stdout ~ compose_pull.stderr) or 'Extracting' in (compose_pull.stdout ~ compose_pull.stderr)"
+
+    # =====================================================================
+    #  BLOCK 4a — free port 53 for Pi-hole.
+    #  Ubuntu's systemd-resolved stub listener owns 127.0.0.53:53, which
+    #  makes Docker's wildcard publish fail with
+    #  "failed to bind host port 0.0.0.0:53/tcp: address already in use".
+    #  Runs after the image pulls (they still need a working resolver) and
+    #  before the stack starts.
+    # =====================================================================
+    - name: Find out who holds port 53
+      ansible.builtin.shell: |
+        set -o pipefail
+        ss -H -lunp 'sport = :53' 2>/dev/null
+        ss -H -ltnp 'sport = :53' 2>/dev/null
+      register: port53_holder
+      changed_when: false
+
+    - name: Capture the upstream resolvers before rewriting resolv.conf
+      when: "'systemd-resolve' in port53_holder.stdout"
+      ansible.builtin.shell: |
+        set -o pipefail
+        grep -hE '^nameserver' /run/systemd/resolve/resolv.conf 2>/dev/null \
+          | awk '{print $2}' \
+          | grep -vE '^127\.0\.0\.5[34]$' || true
+      register: upstream_ns
+      changed_when: false
+
+    - name: Disable the systemd-resolved stub listener (Pi-hole needs 0.0.0.0:53)
+      when: "'systemd-resolve' in port53_holder.stdout"
+      ansible.builtin.lineinfile:
+        path: /etc/systemd/resolved.conf
+        regexp: '^#?\s*DNSStubListener='
+        line: DNSStubListener=no
+        mode: "0644"
+      register: stub_listener
+
+    - name: Restart systemd-resolved right away (handlers run after the stack start)
+      when: stub_listener is changed
+      ansible.builtin.systemd:
+        name: systemd-resolved
+        state: restarted
+
+    - name: Point the host at a real resolver (127.0.0.53 the stub is gone now)
+      when: stub_listener is changed
+      ansible.builtin.copy:
+        dest: /etc/resolv.conf
+        mode: "0644"
+        follow: false
+        content: |
+          # Written by Ansible (deploy/sites/homeserver.yml): the systemd-resolved
+          # stub listener is disabled so Pi-hole can publish DNS on port 53.
+          {% for ns in (upstream_ns.stdout_lines | default([]) + ['1.1.1.1']) | unique %}
+          nameserver {{ ns }}
+          {% endfor %}
+
+    - name: Verify port 53 is free for the Pi-hole container
+      when: "'systemd-resolve' in port53_holder.stdout"
+      ansible.builtin.shell: |
+        set -o pipefail
+        test -z "$(ss -H -ltn 'sport = :53')"
+      changed_when: false
+      register: port53_free
+      until: port53_free.rc == 0
+      retries: 10
+      delay: 2
+
+    - name: Warn if a foreign process (not systemd-resolved, not our Pi-hole) owns port 53
+      when:
+        - "'systemd-resolve' not in port53_holder.stdout"
+        - port53_holder.stdout | length > 0
+        - "'docker-proxy' not in port53_holder.stdout"
+        - "'pihole' not in port53_holder.stdout"
+      ansible.builtin.debug:
+        msg: >-
+          Port 53 is held by another process ({{ port53_holder.stdout_lines | first | default('?') }}).
+          Pi-hole will fail to bind 0.0.0.0:53 until that is stopped.
+
+    # An earlier failed bind leaves a Pi-hole container with an empty network
+    # attachment (no IP, no routes) that `compose up` happily reuses, so it can
+    # never resolve DNS. Recreate it in that case.
+    # HOST networking has no IPAddress by design (network_mode: host) — the check
+    # must accept that, or every run would delete and recreate a healthy Pi-hole.
+    - name: Check whether an existing Pi-hole container has no network attachment
+      ansible.builtin.shell: |
+        set -o pipefail
+        docker inspect homelab-pihole >/dev/null 2>&1 || exit 2
+        docker inspect homelab-pihole | python3 -c "import json,sys; d=json.load(sys.stdin)[0]; mode=d['HostConfig'].get('NetworkMode'); nets=d['NetworkSettings'].get('Networks') or {}; sys.exit(0 if mode == 'host' or [v for v in nets.values() if v.get('IPAddress')] else 1)"
+      register: pihole_attached
+      changed_when: false
+      failed_when: false
+
+    - name: Remove the broken Pi-hole container so compose recreates it
+      when: pihole_attached.rc == 1
+      ansible.builtin.command: docker rm -f homelab-pihole
+      changed_when: true
+
+    - name: Start the stack
+      ansible.builtin.command:
+        cmd: docker compose -f {{ compose_dir }}/docker-compose.yml up -d --remove-orphans
+      environment:
+        COMPOSE_PROJECT_NAME: "{{ compose_project }}"
+      register: compose_up
+      # `command` has no idea what the command does and reports "changed" on every
+      # run — the recap claimed a change even when compose only said "Running".
+      # Compose prints one status line per container either way, so the truth is
+      # in its own output (both streams: it writes progress to stderr).
+      changed_when: >-
+        (compose_up.stdout ~ compose_up.stderr)
+        is search('(Recreated|Created|Started|Pulled|Removed)')
+      # First boot pulls images and runs the database migrations — give it headroom.
+      timeout: 1800
+
+    # =====================================================================
+    #  BLOCK 5 — point Hermes at its model endpoint
+    #  The base URL reaches the container through the environment (rendered by
+    #  template/docker-compose.yml.j2). The model ID is a Hermes *setting* with no
+    #  env var of its own and is written with `hermes config set` — never by
+    #  editing config.yaml, where a stray indent corrupts the live gateway.
+    # =====================================================================
+    - name: Read Hermes' currently configured model ID
+      when: hermes_model_base_url | length > 0
+      ansible.builtin.command: docker exec homelab-hermes hermes config get model.default
+      register: hermes_model_current
+      changed_when: false
+      failed_when: false
+
+    - name: Point Hermes at the endpoint and its model ID
+      # Only when the ID is not already configured: `hermes config set` always
+      # writes, so an unguarded task would report changed on every run.
+      when:
+        - hermes_model_base_url | length > 0
+        - hermes_model_name not in (hermes_model_current.stdout | default(''))
+      ansible.builtin.shell: |
+        set -e
+        docker exec homelab-hermes hermes config set model.provider custom
+        docker exec homelab-hermes hermes config set model.base_url "{{ hermes_model_base_url }}"
+        docker exec homelab-hermes hermes config set model.default "{{ hermes_model_name }}"
+
+    - name: Point Hermes' auxiliary tasks at the main model
+      # Titles, compression, vision, review, curator, … default to provider "auto":
+      # that probes for a Nous Portal login first and logs
+      # "nous requested but Nous Portal not configured" on a box that has none.
+      # The endpoint is the same model for all of them (and multimodal), so they
+      # are pinned to it. `hermes config set` always writes, so each key is read
+      # first and the task reports changed only if something actually changed.
+      when: hermes_model_base_url | length > 0
+      vars:
+        hermes_aux_tasks:
+          - vision
+          - compression
+          - skills_hub
+          - approval
+          - review
+          - mcp
+          - title_generation
+          - memory_query_rewrite
+          - tts_audio_tags
+          - triage_specifier
+          - kanban_decomposer
+          - profile_describer
+          - goal_judge
+          - curator
+          - monitor
+          - background_review
+          - moa_reference
+          - moa_aggregator
+      ansible.builtin.shell: |
+        set -e
+        changed=0
+        for t in {{ hermes_aux_tasks | join(' ') }}; do
+          current=$(docker exec homelab-hermes hermes config get auxiliary.$t.provider 2>/dev/null | tail -1)
+          if [ "$current" != "main" ]; then
+            docker exec homelab-hermes hermes config set auxiliary.$t.provider main
+            changed=1
+          fi
+        done
+        echo "changed=$changed"
+      register: hermes_aux
+      changed_when: "'changed=1' in hermes_aux.stdout"
+
+    # =====================================================================
+    #  BLOCK 6 — backups (restic -> the CIFS share on `gin`)
+    # =====================================================================
+    - name: Install restic and cifs-utils
+      ansible.builtin.apt:
+        name:
+          - restic
+          - cifs-utils
+        state: present
+        update_cache: true
+      tags: [backup]
+
+    - name: Ensure cron is installed (the daily backup runs from cron)
+      ansible.builtin.apt:
+        name: cron
+        state: present
+        update_cache: true
+      tags: [backup]
+
+    - name: Ensure cron is enabled and running
+      ansible.builtin.service:
+        name: cron
+        state: started
+        enabled: true
+      tags: [backup]
+
+    - name: Create the backup directory (scripts + secrets, root only)
+      ansible.builtin.file:
+        path: "{{ restic_backup_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+      tags: [backup]
+
+    - name: Render the restic environment (repository, password, paths, retention)
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../templates/restic-env.j2"
+        dest: "{{ restic_backup_dir }}/.restic-env"
+        owner: root
+        group: root
+        mode: "0600"
+      tags: [backup]
+
+    - name: Render the CIFS credentials for the backup share
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../templates/cifs-credentials.j2"
+        dest: "{{ restic_backup_dir }}/.cifs-credentials"
+        owner: root
+        group: root
+        mode: "0600"
+      tags: [backup]
+
+    - name: Mount the backup share (//{{ smb_server }}/{{ smb_share }})
+      # Best effort on purpose: `gin` can be off while this box is provisioned.
+      # What matters is the fstab entry (it survives reboots) — and the backup
+      # script mounts the share on demand, refusing to run unmounted.
+      ansible.posix.mount:
+        path: "{{ smb_mount_point }}"
+        src: "//{{ smb_server }}/{{ smb_share }}"
+        fstype: cifs
+        # uid/gid 0 + 0600/0700: only root reads and writes the repository.
+        opts: >-
+          credentials={{ restic_backup_dir }}/.cifs-credentials,uid=0,gid=0,file_mode=0600,dir_mode=0700,iocharset=utf8,_netdev,nofail
+        state: mounted
+      register: backup_share
+      failed_when: false
+      tags: [backup]
+
+    - name: Check whether the backup share is mounted
+      ansible.builtin.command: mountpoint -q {{ smb_mount_point }}
+      register: backup_share_mountpoint
+      changed_when: false
+      failed_when: false
+      tags: [backup]
+
+    - name: Warn when the backup share is not mounted
+      when: backup_share_mountpoint.rc != 0
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: //{{ smb_server }}/{{ smb_share }} is not mounted at
+          {{ smb_mount_point }} ({{ backup_share.msg | default('mount failed') }}).
+          The fstab entry is in place, so it mounts on the next boot or with
+          `mount {{ smb_mount_point }}` — until then the backup job aborts
+          instead of writing into a local directory that looks like the share.
+      tags: [backup]
+
+    - name: Deploy the backup script
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/restic-backup.sh"
+        dest: "{{ restic_backup_dir }}/restic-backup.sh"
+        owner: root
+        group: root
+        mode: "0755"
+      tags: [backup]
+
+    - name: Deploy the restore script
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/restic-restore.sh"
+        dest: "{{ restic_backup_dir }}/restic-restore.sh"
+        owner: root
+        group: root
+        mode: "0755"
+      tags: [backup]
+
+    - name: Schedule the daily backup ({{ restic_cron_hour }}:{{ restic_cron_minute }})
+      ansible.builtin.cron:
+        name: "homelab-restic-backup"
+        minute: "{{ restic_cron_minute }}"
+        hour: "{{ restic_cron_hour }}"
+        job: "{{ restic_backup_dir }}/restic-backup.sh >> {{ restic_log }} 2>&1"
+        user: root
+      tags: [backup]
+
+    # =====================================================================
+    #  BLOCK 7 — first-run checklist (printed for the operator)
+    # =====================================================================
+    - name: Print first-run checklist
+      vars:
+        rp: "{{ rp_box_name }}.{{ rp_domain }}"
+      ansible.builtin.debug:
+        msg:
+          - "=== HOMELAB PROVISIONED. First-run steps (each one-time): ==="
+          - ""
+          - "0) DNS: point every device on the LAN at this box ({{ rp_box_ip }}) as its DNS server."
+          - "   All services are then reachable by name: http://{{ rp }} (entry page: links + live container status) and"
+          - "   doc/auth/hermes/kb/pdf/automation/dns/container.{{ rp }}  (nginx reverse proxy, port {{ rp_http_port }})."
+          - "   Pi-hole's admin password is already set to the one in group_vars (pihole_admin_password)."
+          - ""
+          - "1) Paperless-ngx (http://doc.{{ rp }}): create your superuser:"
+          - "     docker exec -it homelab-paperless python3 manage.py createsuperuser"
+          - "   Drop documents into the Samba share's 'consume' folder to auto-import."
+          - ""
+          - "2) Outline (http://kb.{{ rp }}): the FIRST user to log in becomes admin. Set up a login provider (Google/Slack) in the UI; if SMTP is unset the magic link is printed to 'docker logs homelab-outline'."
+          - ""
+          - "3) Authentik (http://auth.{{ rp }}/if/flow/initial-setup/): create your admin user."
+          - "   Use it as the OIDC/SSO provider for Outline and anything else."
+          - ""
+          - "4) Hermes Agent (http://hermes.{{ rp }} / API :{{ hermes_port_api }}): run the one-time setup wizard to add your model provider, API keys + chat platform:"
+          - "     docker run -it --rm -v {{ homelab_root }}/hermes:/opt/data {{ hermes_image }} setup"
+          - "   In-repo alternative: set hermes_model_base_url (+ hermes_model_api_key in"
+          - "   group_vars — the playbook then wires OPENAI_BASE_URL into the container,"
+          - "   applies hermes_model_name with 'hermes config set model.default' and pins"
+          - "   all auxiliary tasks (vision, compression, titles, …) to the same model."
+          - "   The API server is usable right away: http://agent.{{ rp }}/v1, Bearer"
+          - "   hermes_api_key, model 'hermes-agent' (bots need 'hermes gateway setup')."
+          - ""
+          - "5) Samba: connect to \\\\share.{{ rp }}\\{{ samba_share_name }} as '{{ samba_user }}' / the password from group_vars (or by IP: \\\\{{ rp_box_ip }}\\{{ samba_share_name }})."
+          - "   (SMB is NOT proxied — the name resolves straight to the box via Pi-hole.)"
+          - ""
+          - "6) Arcane (http://container.{{ rp }}): open the UI and create your admin account (first-run, no pre-seeded credentials)."
+          - "   Entry-page status comes from Arcane: create an API key (Environments -> Local Docker) and set arcane_api_key in group_vars; the page shows 'status unavailable' until then."
+          - ""
+          - "7) Stirling PDF (http://pdf.{{ rp }}): login is ON by default — the image"
+          - "   ships admin/stirling. Log in and change that password immediately (the"
+          - "   whole LAN can reach it). Set SECURITY_ENABLELOGIN=false in group_vars"
+          - "   if you want a no-login instance instead."
+          - ""
+          - "8) Windmill (http://automation.{{ rp }}): the first login is the superadmin"
+          - "   account the image creates: admin@windmill.dev / changeme. Change it,"
+          - "   then create your workspace. BASE_URL is already http://automation.{{ rp }}."
+          - ""
+          - "9) Pi-hole dashboard (http://dns.{{ rp }}): verify the 'Local DNS Records' / gravity settings are as you want."
+          - ""
+          - "10) Backups: a daily cron job ({{ restic_cron_hour }}:{{ restic_cron_minute }}) snapshots {{ restic_paths | join(', ') }}"
+          - "    to //{{ smb_server }}/{{ smb_share }}/koriander15-backup (retention {{ restic_retention_daily }}/{{ restic_retention_weekly }}/{{ restic_retention_monthly }}, log {{ restic_log }})."
+          - "    Run it once by hand:  {{ restic_backup_dir }}/restic-backup.sh"
+          - "    Restore:              {{ restic_backup_dir }}/restic-restore.sh --list   (no options = staging restore)"
+          - ""
+          - "=== Do NOT ship the default 'CHANGEME_*' passwords. Edit deploy/group_vars/all.yml and re-run. ==="
+      tags: [always]
+
+  handlers:
+    - name: restart nginx
+      # NOT `nginx -s reload`: the template module replaces the file atomically
+      # (temp file + rename), and nginx has it bind-mounted — the running
+      # container keeps the OLD inode, so a reload would re-read the old bytes
+      # and the new server blocks would silently never take effect. Restarting
+      # the container re-resolves the mount. Skipped while it is not running
+      # (first run: compose has already created it with the new file).
+      # Tagged like the tasks that notify it, so `--tags proxy` (entry page /
+      # proxy config only) still restarts the proxy.
+      tags: [proxy]
+      ansible.builtin.shell: |
+        docker ps --filter name=homelab-nginx --filter status=running -q | grep -q . \
+          && docker restart homelab-nginx || true
+      changed_when: true
+
+    - name: restart docker
+      ansible.builtin.systemd:
+        name: docker
+        state: restarted
+

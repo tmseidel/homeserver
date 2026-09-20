@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Render the repo's Jinja templates the way Ansible does (offline, for diffing).
+
+Ansible's template module defaults: trim_blocks=True, lstrip_blocks=False,
+keep_trailing_newline=True. group_vars values are templated recursively, so
+`{{ }}`-containing values (paperless_url, rp_subdomains['dns'], …) are resolved
+in a second pass. Usage:  python3 deploy/files/render-templates.py [outdir]
+"""
+import sys, pathlib, yaml, jinja2
+
+root = pathlib.Path(__file__).resolve().parents[2]
+deploy = root / "deploy"
+out = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "/tmp/render")
+out.mkdir(parents=True, exist_ok=True)
+
+ctx = yaml.safe_load((deploy / "group_vars/all.yml").read_text())
+
+
+def resolve_all(vars_: dict, rounds: int = 6) -> dict:
+    """Resolve `{{ }}` in every STRING LEAF, recursively — Ansible templates
+    nested vars too (rp_subdomains['dns'] is itself "{{ rp_box_ip }}:...")."""
+
+    def walk(obj):
+        if isinstance(obj, str):
+            if "{{" not in obj:
+                return obj
+            for _ in range(4):
+                try:
+                    new = jinja2.Template(obj).render(**vars_)
+                except Exception:
+                    return obj
+                if new == obj:
+                    break
+                obj = new
+            return obj
+        if isinstance(obj, dict):
+            return {k: walk(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [walk(v) for v in obj]
+        return obj
+
+    for _ in range(rounds):
+        new_ctx = walk(vars_)
+        if new_ctx == vars_:
+            break
+        vars_ = new_ctx  # type: ignore[assignment]  # walk() keeps the same shape
+    return vars_
+
+
+ctx = resolve_all(ctx)
+
+env = jinja2.Environment(
+    trim_blocks=True,
+    lstrip_blocks=False,
+    keep_trailing_newline=True,
+    loader=jinja2.FileSystemLoader(str(deploy / "templates")),
+)
+
+for name in ("nginx.conf.j2", "nginx-index.html.j2", "docker-compose.yml.j2", "restic-env.j2"):
+    text = env.get_template(name).render(**ctx)
+    target = out / name.replace(".j2", "")
+    target.write_text(text)
+    left = [t for t in ("{{", "{%", "{#") if t in text]
+    print(f"{target}  {len(text)} bytes" + (f"  !! UNRENDERED {left}" if left else ""))

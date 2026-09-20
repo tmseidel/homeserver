@@ -1,0 +1,25 @@
+# Restic environment for the homelab backup.
+# Rendered by Ansible from deploy/group_vars/all.yml — do not edit on the box.
+# Mode 0600, root only: RESTIC_PASSWORD is what makes the snapshots on the
+# share readable at all. Without it the repository is unrecoverable.
+export RESTIC_REPOSITORY="{{ restic_repository }}"
+export RESTIC_PASSWORD="{{ restic_password }}"
+
+# ── What goes into every snapshot (missing paths are skipped at run time) ──
+export BACKUP_PATHS="{{ restic_paths | join(' ') }}"
+export BACKUP_EXCLUDES="{{ restic_excludes | join(' ') }}"
+export BACKUP_TAG="{{ restic_tag }}"
+
+# ── Backup target / staging ──
+export MOUNT_POINT="{{ smb_mount_point }}"
+export DB_DUMP="{{ restic_db_dump | lower }}"
+
+# ── Retention: same policy as the other restic jobs in this environment ──
+export RETENTION_DAILY="{{ restic_retention_daily }}"
+export RETENTION_WEEKLY="{{ restic_retention_weekly }}"
+export RETENTION_MONTHLY="{{ restic_retention_monthly }}"
+
+export LOG_FILE="{{ restic_log }}"
+{% if restic_uptime_kuma_url %}
+export UPTIME_KUMA_URL="{{ restic_uptime_kuma_url }}"
+{% endif %}

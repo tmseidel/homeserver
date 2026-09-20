@@ -1,0 +1,312 @@
+# =============================================================================
+#  homelab group variables — single source of truth for the whole setup
+#
+#  Target box: i5-8600 (6c/12t), 64GB DDR4, NVMe.
+#  Every service runs in Docker.
+# =============================================================================
+
+# ---- secrets ---------------------------------------------------------------
+# No password, token or API key is declared in this file. They live in the
+# sibling file secrets.yml (ansible-vault encrypted, committed):
+#
+#   group_vars/all/vars.yml      this file — every non-secret setting
+#   group_vars/all/secrets.yml   the 17 credentials, vaulted
+#   ../secrets.example.yml       plaintext template documenting each credential
+#
+# Do NOT re-declare any of them here "as a default": files in this directory
+# are merged alphabetically and the LAST one wins, so a placeholder in vars.yml
+# would silently override the vaulted value (pre_tasks asserts would then fail
+# the run — but only after the fact). Ops:
+#   ansible-vault edit  deploy/group_vars/all/secrets.yml
+#   ansible-vault view  deploy/group_vars/all/secrets.yml
+# The vault password file is set in ansible.cfg and lives outside the repo.
+
+# ---- host / paths -----------------------------------------------------------
+# Base directory for all state (data, models, configs). Change if you prefer.
+homelab_root: /opt/homelab
+# Where the docker-compose file and its .env live on the target.
+compose_dir: /opt/homelab/compose
+# Samba share root on the host.
+samba_share_root: /opt/homelab/samba
+
+# ---- networking -------------------------------------------------------------
+# All app web ports bind here. 127.0.0.1 = LAN-only / behind a reverse proxy.
+# If you later put Caddy/nginx in front, keep 127.0.0.1 and add a proxy.
+# If the box is directly reachable and you accept the risk, use 0.0.0.0.
+bind_addr: "127.0.0.1"
+
+# ---- reverse proxy + DNS names (nginx + Pi-hole) ----------------------------
+# Every service is published by name: <sub>.<box>.<domain>. Pi-hole serves the
+# records (Pi-hole v6 "Local DNS Records" = pihole.toml [dns] hosts), nginx dispatches by Host header
+# (templates/nginx.conf.j2). Do NOT use ".local" for the zone — reserved for mDNS.
+rp_domain: "lan"
+rp_box_name: "koriander15"
+# The IP every service name resolves to — this box's LAN address.
+rp_box_ip: "192.168.178.55"
+# The reverse proxy IS the LAN entry point, so it binds every interface (unlike
+# `bind_addr` above, which keeps the raw app ports loopback-only).
+rp_bind_addr: "0.0.0.0"
+# IPv6 counterpart. A Docker port mapping publishes exactly one stack, so the
+# v6 side needs its own entry — and Pi-hole serves an AAAA for the box's own
+# hostname, i.e. for the apex name: without this, that record points at a
+# refused port and IPv6-preferring clients stall on it before falling back.
+rp_bind_addr_v6: "[::]"
+rp_http_port: 80
+# subdomain -> compose service:port (resolved per request via Docker's DNS).
+# Exception: `dns` — Pi-hole uses host networking for its DHCP server, so it has
+# no name on the compose network any more; nginx talks to the host's port.
+rp_subdomains:
+  doc: paperless:8000
+  auth: authentik:9000
+  hermes: hermes:9119
+  agent: hermes:8642
+  kb: outline:3000
+  pdf: stirling:8080
+  automation: windmill-server:8000
+  dns: "{{ rp_box_ip }}:{{ pihole_port_http }}"   # host networking, see below
+  container: arcane:3552
+# Description shown on the apex index page (keys must match rp_subdomains).
+rp_labels:
+  doc: "Paperless-ngx — document management (imports from the Samba consume folder)"
+  auth: "Authentik — identity provider / SSO (OIDC)"
+  hermes: "Hermes Agent — dashboard"
+  agent: "Hermes Agent — OpenAI-compatible API (Base URL /v1, Bearer hermes_api_key)"
+  kb: "Outline — team wiki"
+  pdf: "Stirling PDF — PDF toolkit (merge/split/OCR/convert)"
+  automation: "Windmill — workflow engine / script runner"
+  dns: "Pi-hole — DNS sinkhole + ad blocking"
+  container: "Arcane — Docker management UI"
+# Icon + health source for the cards on the apex entry page. Keys must match
+# rp_subdomains — plus `share`, which is deliberate: Samba is not proxied, but
+# its container is checked like every other one. `service` is the COMPOSE service
+# name whose container the page looks up (container name
+# <compose_project>-<service>, matched on the com.docker.compose.service label of
+# the live container list Arcane returns). `icon` is any emoji/short string.
+rp_services:
+  doc:        { icon: "📄", service: paperless }
+  auth:       { icon: "🔐", service: authentik }
+  hermes:     { icon: "🤖", service: hermes }
+  agent:      { icon: "🔌", service: hermes }
+  kb:         { icon: "📚", service: outline }
+  pdf:        { icon: "🧾", service: stirling }
+  automation: { icon: "⚙️", service: windmill-server }
+  dns:        { icon: "🛡️", service: pihole }
+  container:  { icon: "🐳", service: arcane }
+  share:      { icon: "📁", service: samba }
+# Names Pi-hole resolves to rp_box_ip (the apex name is added by the template).
+# `share` is included on purpose: SMB is not proxied, it resolves straight here.
+rp_dns_names:
+  - doc
+  - auth
+  - hermes
+  - agent
+  - kb
+  - pdf
+  - automation
+  - dns
+  - container
+  - share
+# Names Pi-hole answers with the ROUTER's address (pihole_dhcp_router) instead of
+# the box's. `fritz.box` is a real public domain, so without a record here the
+# query goes to the upstream resolvers (Google DNS at the moment) and comes back
+# as some random internet host — the router UI is then unreachable by name for
+# every client that uses Pi-hole.
+rp_router_dns_names:
+  - fritz.box
+
+# ---- docker -----------------------------------------------------------------
+# Pull latest images on every run (set false to pin tags and go stable).
+pull_images: true
+# Use compose `--profile` to scope what comes up (see the playbook).
+# We start the full set by default.
+
+# ---- pi-hole ----------------------------------------------------------------
+# Pi-hole runs with HOST networking (network_mode: host) so its DHCP server can
+# reach the LAN: with the compose bridge, dnsmasq has no interface in the LAN
+# subnet and DHCP broadcasts never leave the bridge (Pi-hole's own docs: use host
+# networking or run a DHCP relay). The container binds 53/67/123 and its web UI
+# directly on the host; 80/443 stay nginx's, hence the UI ports below.
+pihole_port_http: 8082
+pihole_port_https: 8443
+# Optional: upstream DNS. Empty = use /etc/resolv.conf as-is.
+pihole_upstream_dns: ""
+
+# ---- DHCP (the FRITZ!Box's DHCP is off, Pi-hole serves the LAN) -------------
+# The pool deliberately starts at .100: below that live devices with self-assigned
+# addresses and the reserved infrastructure.
+pihole_dhcp_active: true
+pihole_dhcp_start: "192.168.178.100"
+pihole_dhcp_end: "192.168.178.200"
+pihole_dhcp_router: "192.168.178.1"        # the FRITZ!Box stays the gateway
+pihole_dhcp_netmask: "255.255.255.0"
+pihole_dhcp_lease_time: "24h"
+# DHCPv6 and router advertisements stay the FRITZ!Box's job.
+pihole_dhcp_ipv6: false
+# Extra static leases, Pi-hole's own form: "<mac>,<ip>,<hostname>,<lease time>"
+# NOT for the box itself: a DHCP server cannot hand out its own address (dnsmasq:
+# "not using configured address ... because it is in use by the server or relay").
+# rp_box_ip is therefore static in the host's netplan — see the README.
+pihole_dhcp_static_leases: []
+
+# ---- paperless-ngx ----------------------------------------------------------
+paperless_port: 8000
+# Public URL Paperless embeds in links; must match the proxy name.
+paperless_url: "http://doc.{{ rp_box_name }}.{{ rp_domain }}"
+
+# ---- outline ----------------------------------------------------------------
+outline_port: 3000
+# Public URL Outline embeds in links; must match the proxy name.
+outline_app_url: "http://kb.{{ rp_box_name }}.{{ rp_domain }}"
+# Storage root on the host (attachments).
+outline_storage_root: "/opt/homelab/outline/storage"
+# Outline needs an auth provider. We enable the magic-link / email flow by
+# default; first user to log in becomes admin. (Add Slack/Google in the UI.)
+outline_default_access: "members"
+# SMTP for magic-link emails. Fill in for real email delivery; if left blank,
+# Outline logs the magic link to `docker logs` (dev/airgap only — not secure).
+outline_smtp_host: ""
+outline_smtp_port: 587
+outline_smtp_user: ""
+outline_smtp_sender: ""
+
+# ---- authentik ----------------------------------------------------------------
+authentik_port: 9000
+authentik_port_https: 9443
+# External URL of authentik (used for OIDC). Adjust to your real domain.
+authentik_external_url: "http://127.0.0.1:9000"
+# First-run: open  {{ authentik_external_url }}/if/flow/initial-setup/  and
+# create your admin. No generated-credential log step is needed in the new
+# flow, but the initial-setup page is the one-time admin bootstrap.
+authentik_insecure: "false"   # set "true" only for an air-gapped/airgap test
+
+# ---- hermes agent -------------------------------------------------------------
+hermes_image: "nousresearch/hermes-agent:latest"
+hermes_port_api: 8642          # OpenAI-compatible API server (gated by env)
+hermes_port_dashboard: 9119
+# Where Hermes stores config/keys/sessions/skills (mounted to /opt/data).
+hermes_data_dir: "/opt/homelab/hermes"
+# Gateway (chat platforms) config lives in the mounted .env / config.yaml;
+# the model provider is configured inside Hermes itself (config.yaml / wizard).
+hermes_api_enabled: "true"
+hermes_api_host: "0.0.0.0"     # container-side; exposed only on bind_addr
+# Dashboard (set to "1" to enable the supervised web dashboard).
+hermes_dashboard: "0"
+# Hermes' model endpoint, OpenAI-compatible. Empty (default) renders nothing and
+# Hermes keeps whatever its own config.yaml/.env select — the `hermes model`
+# wizard writes those inside hermes_data_dir. Set the base URL here and the
+# playbook wires OPENAI_BASE_URL into the container (the documented env override
+# for a custom endpoint, it wins over .env) and applies the model ID below with
+# `hermes config set`.
+hermes_model_base_url: "http://192.168.178.197:8001/v1"
+# Model ID as the endpoint exposes it (/v1/models). Applied by the playbook with
+# `hermes config set model.default` — the ID has no environment variable.
+hermes_model_name: "Qwen3.8-27B-W4A16-AWQ"
+
+# ---- arcane (Docker management UI) --------------------------------------------
+# Image is `manager` (project name is arcane, image name is manager — keep it
+# exactly as the official docs use it). First run: open the UI, create an
+# admin account (Arcane has no pre-seeded credentials — you set them in the UI).
+arcane_image: "ghcr.io/getarcaneapp/manager:latest"
+arcane_port: 3552
+# Arcane's container identity.
+arcane_puid: 1000
+arcane_pgid: 1000
+# Optional: run Arcane's compose stacks from a host directory (shown in the
+# UI as project folders). Empty = none.
+arcane_projects_dir: ""
+# Optional hardening: route Arcane's Docker access through Tecnativa's
+# socket proxy (least-privilege: no build/secrets/configs/node/swarm).
+# Off by default — on a single-user box the direct socket is the simpler path
+# and matches the official quick-start.
+arcane_use_socket_proxy: false
+
+# ---- stirling pdf (PDF toolkit) ------------------------------------------------
+# Web UI for merge/split/OCR/convert/compress, all local (LibreOffice + Tesseract
+# ship inside the image). State is bind-mounted, so the PDFs/settings survive a
+# re-pull. The `-fat`/`-ultra-lite` variants exist (more tools / no LibreOffice).
+stirling_image: "stirlingtools/stirling-pdf:latest"
+stirling_port: 8081
+# The container user (PUID/PGID). 1000 = the first host user (`id -u tom`), which
+# is also what owns the bind-mounted state dirs.
+stirling_puid: 1000
+stirling_pgid: 1000
+# Login is ON by default in the current image, and the first start creates
+# admin/stirling — which everyone on the LAN could use until you change it (see
+# the first-run checklist). false = no authentication at all: single-user box only.
+stirling_enable_login: true
+# UI language + the name in the header.
+stirling_default_locale: "de-DE"
+stirling_app_name: "Stirling PDF"
+# Upload cap in MB. nginx lets 1g through, this is the app's own limit.
+stirling_max_file_size_mb: 200
+
+# ---- windmill (workflow engine / script runner) -------------------------------
+# Slim layout: the server serves the UI on :8000, the workers execute the scripts
+# and everything shares one PostgreSQL. Upstream additionally ships windmill-extra
+# (LSP autocomplete + debugger websockets, 7.6 GB image) — deliberately left out:
+# the editor works without it, and jobs/logs do not pass through it.
+# First login is admin@windmill.dev / changeme — change it (see the first-run
+# checklist).
+windmill_image: "ghcr.io/windmill-labs/windmill:main"
+windmill_port: 8001
+# Public URL: webhook URLs, share links and OAuth redirects are built from this.
+windmill_base_url: "http://automation.{{ rp_box_name }}.{{ rp_domain }}"
+# Memory ceiling per worker (they run arbitrary scripts: cap them instead of
+# letting one job take the box down).
+windmill_worker_mem_limit_gib: 2
+
+# ---- samba --------------------------------------------------------------------
+samba_port: 445
+samba_workgroup: "WORKGROUP"
+# Share definition: name is how the share appears on clients, container path
+# is always /data (dperson convention; the host share root is mounted there),
+# browse=yes, readonly=no, guest=no (auth required).
+samba_share_name: "homelab"
+samba_share_container_path: "/data"
+samba_share_browse: "yes"
+samba_share_readonly: "no"
+samba_share_guest: "no"
+samba_share_comment: "Homelab files"
+samba_user: "tom"
+
+# ---- backup (restic -> the CIFS share on `gin`) -------------------------------
+# A daily restic snapshot of the homelab data. The repository is an ordinary
+# restic repo on a CIFS mount: the share is mounted root-only via a credentials
+# file, and the scripts refuse to run while the mount point is not actually
+# mounted — otherwise restic would fill a directory on the local disk that
+# merely looks like the backup share. Scripts + secrets live in
+# restic_backup_dir (outside homelab_root, so the restic password never ends up
+# inside its own backup).
+restic_backup_dir: "{{ homelab_root }}-backup"      # /opt/homelab-backup
+# SMB target: //gin/Public/koriander15-backup. The account carries the domain
+# ("gin\tom"): the SMB server rejects the split form (domain= + username=).
+smb_server: "gin"
+smb_share: "Public"
+smb_user: "gin\\tom"
+smb_mount_point: "/mnt/gin"
+restic_repository: "{{ smb_mount_point }}/koriander15-backup"
+restic_tag: "homelab"
+# Snapshot contents (missing paths are skipped at run time).
+restic_paths:
+  - "{{ homelab_root }}"                  # all service state below /opt/homelab
+  - "/etc/netplan"                        # host networking — needed for a bare-metal rebuild
+  # Arcane keeps its own state in a named volume; Docker prefixes named volumes
+  # with the compose project, so the directory is <project>_arcane-data.
+  - "/var/lib/docker/volumes/{{ compose_project }}_arcane-data"
+restic_excludes: []
+# Retention — same policy as the other restic jobs (30 daily / 8 weekly / 12 monthly).
+restic_retention_daily: 30
+restic_retention_weekly: 8
+restic_retention_monthly: 12
+# PostgreSQL dumps run before the file backup and ride along in the same
+# snapshot: a hot copy of a running cluster is not a usable backup.
+restic_db_dump: true
+restic_log: "/var/log/homelab-backup.log"
+restic_cron_minute: "30"
+restic_cron_hour: "2"
+# Optional Uptime Kuma push monitor (status up/down + error message).
+restic_uptime_kuma_url: ""
+
+# ---- misc ---------------------------------------------------------------------
+# Compose project name (prefixes container names).
+compose_project: "homelab"

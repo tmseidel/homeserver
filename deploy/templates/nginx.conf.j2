@@ -1,0 +1,132 @@
+# nginx reverse proxy — one subdomain per homelab service.
+# Rendered by Ansible from deploy/templates/nginx.conf.j2.
+# DNS for every name is provided by Pi-hole (v6 "Local DNS Records").
+#
+# Dual-stack: every server block listens on IPv4 AND IPv6. Pi-hole serves an
+# AAAA for the box's own hostname — which IS the apex name — and the container
+# is published on [::] as well (docker-compose.yml.j2), so a v4-only listener
+# would refuse those connections.
+#
+# Robustness: each upstream is referenced via a *variable* (set $upstream) with
+# the Docker built-in resolver (127.0.0.11), so nginx RESOLVES at request time,
+# not at startup. This means:
+#   - nginx starts cleanly even if an upstream container is not up yet;
+#   - if an upstream restarts, nginx picks it back up automatically;
+#   - `nginx -t` passes anywhere (variables are not resolved at config-test).
+worker_processes auto;
+
+events {
+    worker_connections 1024;
+}
+
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+    sendfile on;
+    # Paperless document uploads (and other large POSTs) must not be capped:
+    client_max_body_size 1g;
+
+    # Docker built-in DNS (resolves the compose service names).
+    resolver 127.0.0.11 valid=30s ipv6=off;
+
+    # WebSocket support (Arcane web terminal, Hermes dashboard, etc.):
+    map $http_upgrade $connection_upgrade {
+        default upgrade;
+        ''      close;
+    }
+
+    # ---- apex: the homelab entry page (also the default_server fallback) ----
+    server {
+        listen 80 default_server;
+        listen [::]:80 default_server;
+        server_name {{ rp_box_name }}.{{ rp_domain }} _;
+        root /usr/share/nginx/html;
+        index index.html;
+{% if arcane_api_key %}
+
+        # Live container status for the entry page. Same-origin reverse proxy on
+        # purpose: Arcane sends no CORS headers, and the browser must never hold
+        # the API key. The upstream URI is HARD-CODED (the request path and its
+        # args are dropped), so this single GET-only endpoint is the only part of
+        # the Arcane API reachable without a login — it cannot mutate anything.
+        # 0 = Arcane's built-in "Local Docker" environment (the socket on this box).
+        location = /api/containers {
+            limit_except GET { deny all; }
+            set $arcane_upstream "http://{{ rp_subdomains['container'] }}";
+            proxy_pass $arcane_upstream/api/environments/0/containers?limit=200;
+            proxy_set_header X-API-Key "{{ arcane_api_key }}";
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_read_timeout 15s;
+            # Polled for live status: never serve a stale list.
+            add_header Cache-Control "no-store" always;
+        }
+{% else %}
+        # arcane_api_key is empty in group_vars -> no status endpoint here; the
+        # entry page renders its cards with "status unavailable".
+{% endif %}
+    }
+
+{% for sub, upstream in rp_subdomains.items() %}
+    # ---- {{ sub }}.{{ rp_box_name }}.{{ rp_domain }} -> {{ upstream }} ----
+    server {
+        listen 80;
+        listen [::]:80;
+        server_name {{ sub }}.{{ rp_box_name }}.{{ rp_domain }};
+        set $upstream "http://{{ upstream }}";
+{% if sub == 'agent' %}
+        # Hermes' OpenAI-compatible API server. Two things matter here:
+        #  - SSE streaming (chat completions) must not be buffered, or answers
+        #    arrive in one lump after the last tool call;
+        #  - the API also carries WebSocket endpoints (/v1/browser-control/ws),
+        #    so the Upgrade/Connection pair has to stay.
+        location / {
+            proxy_pass $upstream;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_http_version 1.1;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+            proxy_buffering off;
+            proxy_cache off;
+            proxy_read_timeout 600s;
+            proxy_send_timeout 600s;
+            add_header X-Accel-Buffering no;
+        }
+{% elif sub == 'automation' %}
+        # /ws/* is Windmill's *LSP* channel — the upstream docs route it to the
+        # LSP service (`reverse_proxy /ws/* -> lsp:3001`). The slim setup does not
+        # deploy that sidecar, so there is nothing to split off here: UI, API and
+        # job results all come from the server. The generous timeouts cover the
+        # API holding a request while the job it waits on runs.
+        location / {
+            proxy_pass $upstream;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_http_version 1.1;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+            proxy_read_timeout 3600s;
+            proxy_send_timeout 3600s;
+        }
+{% else %}
+        location / {
+            proxy_pass $upstream;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_http_version 1.1;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+            proxy_read_timeout 300s;
+        }
+{% endif %}
+    }
+
+{% endfor %}
+}
