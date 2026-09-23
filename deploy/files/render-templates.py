@@ -5,15 +5,55 @@ Ansible's template module defaults: trim_blocks=True, lstrip_blocks=False,
 keep_trailing_newline=True. group_vars values are templated recursively, so
 `{{ }}`-containing values (paperless_url, rp_subdomains['dns'], …) are resolved
 in a second pass. Usage:  python3 deploy/files/render-templates.py [outdir]
+
+Loads every file in deploy/group_vars/all/ — the directory layout Ansible merges
+— and decrypts the vaulted secrets.yml through the vault_password_file named in
+ansible.cfg: rendering without the secrets would make every secret-bearing line
+look like a change. Without ansible-vault or that file the secrets are skipped
+and those lines render empty (the diff is then noisy, not wrong).
 """
-import sys, pathlib, yaml, jinja2
+import subprocess, sys, pathlib, yaml, jinja2
 
 root = pathlib.Path(__file__).resolve().parents[2]
 deploy = root / "deploy"
 out = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "/tmp/render")
 out.mkdir(parents=True, exist_ok=True)
 
-ctx = yaml.safe_load((deploy / "group_vars/all.yml").read_text())
+
+def vault_password_file():
+    """vault_password_file from ansible.cfg — it lives outside the repo on
+    purpose (see the comment there), hence the explicit lookup."""
+    for line in (deploy / "ansible.cfg").read_text().splitlines():
+        if line.strip().startswith("vault_password_file"):
+            return pathlib.Path(line.split("=", 1)[1].strip()).expanduser()
+    return None
+
+
+def load_group_vars() -> dict:
+    """group_vars/all/*.yml in alphabetical order, later file wins — the merge
+    Ansible does (see the warning at the top of vars.yml about re-declaring
+    secrets there)."""
+    merged: dict = {}
+    for path in sorted((deploy / "group_vars" / "all").glob("*.yml")):
+        text = path.read_text()
+        if text.startswith("$ANSIBLE_VAULT"):
+            pw = vault_password_file()
+            if pw is None or not pw.exists():
+                print(f"  (skipping encrypted {path.name}: no vault password file)")
+                continue
+            try:
+                text = subprocess.run(
+                    ["ansible-vault", "view", "--vault-password-file", str(pw), str(path)],
+                    capture_output=True, text=True, check=True,
+                ).stdout
+            except (OSError, subprocess.CalledProcessError) as exc:
+                print(f"  (skipping encrypted {path.name}: {exc})")
+                continue
+        merged.update(yaml.safe_load(text) or {})
+    return merged
+
+
+ctx = load_group_vars()
 
 
 def resolve_all(vars_: dict, rounds: int = 6) -> dict:
