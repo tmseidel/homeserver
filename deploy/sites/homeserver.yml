@@ -363,16 +363,6 @@
       register: port53_holder
       changed_when: false
 
-    - name: Capture the upstream resolvers before rewriting resolv.conf
-      when: "'systemd-resolve' in port53_holder.stdout"
-      ansible.builtin.shell: |
-        set -o pipefail
-        grep -hE '^nameserver' /run/systemd/resolve/resolv.conf 2>/dev/null \
-          | awk '{print $2}' \
-          | grep -vE '^127\.0\.0\.5[34]$' || true
-      register: upstream_ns
-      changed_when: false
-
     - name: Disable the systemd-resolved stub listener (Pi-hole needs 0.0.0.0:53)
       when: "'systemd-resolve' in port53_holder.stdout"
       ansible.builtin.lineinfile:
@@ -388,8 +378,20 @@
         name: systemd-resolved
         state: restarted
 
-    - name: Point the host at a real resolver (127.0.0.53 the stub is gone now)
-      when: stub_listener is changed
+    - name: Point the host's resolver at the LAN (Pi-hole) first, public DNS last
+      # Deliberately NOT gated on the stub_listener change, and deliberately not
+      # built from the captured upstream resolvers: that is what made the host
+      # unable to resolve LAN names. The old version ran once, on the first
+      # provisioning, and wrote the resolvers systemd-resolved had learned from
+      # DHCP — on this box Google DNS and the box's own address. Google answers
+      # NXDOMAIN for a single-label LAN name and glibc takes an NXDOMAIN as final
+      # (it only falls through to the next server on timeout), so
+      # `mount //gin/Public` failed with "could not resolve address for gin" and
+      # the nightly backup job aborted before restic started — every night since
+      # it was installed. Order matters more than the list: LAN resolver first,
+      # the FRITZ!Box second (it answers during the boot window before the Pi-hole
+      # container is up, where glibc would time out and fall through), public DNS
+      # as last resort only.
       ansible.builtin.copy:
         dest: /etc/resolv.conf
         mode: "0644"
@@ -397,9 +399,13 @@
         content: |
           # Written by Ansible (deploy/sites/homeserver.yml): the systemd-resolved
           # stub listener is disabled so Pi-hole can publish DNS on port 53.
-          {% for ns in (upstream_ns.stdout_lines | default([]) + ['1.1.1.1']) | unique %}
-          nameserver {{ ns }}
-          {% endfor %}
+          # Pi-hole first on purpose — it resolves the LAN names this box needs and
+          # forwards the rest. A public resolver above it answers NXDOMAIN for LAN
+          # names, which glibc treats as final, and LAN lookups then fail.
+          nameserver {{ rp_box_ip }}
+          nameserver {{ pihole_dhcp_router }}
+          nameserver 1.1.1.1
+      tags: [dns]
 
     - name: Verify port 53 is free for the Pi-hole container
       when: "'systemd-resolve' in port53_holder.stdout"
@@ -579,10 +585,24 @@
         mode: "0600"
       tags: [backup]
 
-    - name: Mount the backup share (//{{ smb_server }}/{{ smb_share }})
-      # Best effort on purpose: `gin` can be off while this box is provisioned.
-      # What matters is the fstab entry (it survives reboots) — and the backup
-      # script mounts the share on demand, refusing to run unmounted.
+    - name: Ensure the backup mount point exists
+      # state=present below never creates it, and a missing directory is one more
+      # way to end up "not mounted" while the fstab entry looks fine.
+      ansible.builtin.file:
+        path: "{{ smb_mount_point }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      tags: [backup]
+
+    - name: Put the backup share into /etc/fstab
+      # state=present writes the entry and stops — it does not mount, so it cannot
+      # fail because the NAS is off or its name does not resolve. state=mounted
+      # (used before) mounted FIRST and aborted when that failed, so nothing was
+      # written at all: no fstab entry, no mount point — while the warning below
+      # still claimed "the fstab entry is in place". The box therefore had a
+      # backup job that never once ran.
       ansible.posix.mount:
         path: "{{ smb_mount_point }}"
         src: "//{{ smb_server }}/{{ smb_share }}"
@@ -590,8 +610,17 @@
         # uid/gid 0 + 0600/0700: only root reads and writes the repository.
         opts: >-
           credentials={{ restic_backup_dir }}/.cifs-credentials,uid=0,gid=0,file_mode=0600,dir_mode=0700,iocharset=utf8,_netdev,nofail
-        state: mounted
+        state: present
+      tags: [backup]
+
+    - name: Mount the backup share now (best effort — `gin` can be off)
+      # Best effort on purpose: the fstab entry above is what survives a reboot,
+      # and the backup script mounts the share on demand and aborts while it is not
+      # mounted. An already-mounted share reports ok, not changed, so a converged
+      # box still shows changed=0.
+      ansible.builtin.command: mount {{ smb_mount_point }}
       register: backup_share
+      changed_when: "backup_share.rc == 0 and 'already mounted' not in (backup_share.stderr | default(''))"
       failed_when: false
       tags: [backup]
 
@@ -607,8 +636,8 @@
       ansible.builtin.debug:
         msg: >-
           WARNING: //{{ smb_server }}/{{ smb_share }} is not mounted at
-          {{ smb_mount_point }} ({{ backup_share.msg | default('mount failed') }}).
-          The fstab entry is in place, so it mounts on the next boot or with
+          {{ smb_mount_point }} ({{ backup_share.stderr | default('mount failed') | trim }}).
+          The fstab entry is in place now, so it mounts on the next boot or with
           `mount {{ smb_mount_point }}` — until then the backup job aborts
           instead of writing into a local directory that looks like the share.
       tags: [backup]
