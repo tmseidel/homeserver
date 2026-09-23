@@ -209,6 +209,36 @@ The alternative is real TLS (a local CA, cert on 443, `https://` in
 back on for Outline) — an all-or-nothing change. Those three URLs are baked into
 OIDC redirect URIs, so a half-TLS stack breaks logins instead of fixing them.
 
+## Paperless: documents in through the Samba share
+
+`\\share.koriander15.lan\homelab` (user `tom`, password `samba_password`) is
+`/opt/homelab/samba` on the box. Anything dropped into its `consume\` subfolder
+is imported by Paperless within seconds: the compose file bind-mounts that host
+directory onto Paperless' own `CONSUMPTION_DIR` (`/usr/src/paperless/consume`),
+which the Samba container and the paperless container share, so the image's
+inotify watcher fires on the SMB write itself — no polling interval needed.
+Keep `consume\` flat; Paperless does recurse into subfolders, but a subfolder
+has to be empty below its last file.
+
+Mounting at the image's default paths is deliberate: `DATA_DIR`
+(`/usr/src/paperless/data`, the database/index) and `MEDIA_ROOT`
+(`/usr/src/paperless/media`, originals + thumbnails) are bind-mounted the same
+way. All three trees then live under `/opt/homelab` and are inside the restic
+snapshot, and there is no `PAPERLESS_*_DIR` path variable left to misspell.
+The former `PAPERLESS_CONSUME_DIR` / `PAPERLESS_DATADIR` were read by no code
+path in the image (`settings.py` reads `PAPERLESS_CONSUMPTION_DIR`,
+`PAPERLESS_DATA_DIR`, `PAPERLESS_MEDIA_ROOT`), so Paperless silently kept the
+anonymous volumes the image declares for those paths: files dropped into the
+share were never consumed, and database and documents sat outside the backup.
+
+The database is PostgreSQL (`paperless-db`), not the image's SQLite fallback:
+the engine follows the presence of `PAPERLESS_DBHOST` (see
+`src/paperless/settings/custom.py`) and the password variable is
+`PAPERLESS_DBPASS`. The share root and `consume` are `0777` because the Samba
+container writes as root while Paperless runs as uid 1000; the image's
+`init-folders` service chowns the three trees to `paperless:paperless` on every
+start, so the host directories need to exist but must not be pre-chowned.
+
 ## Backups (restic -> the CIFS share on `gin`)
 
 A cron job snapshots the homelab data every day at 02:30 into a restic
@@ -222,11 +252,18 @@ repository on `//gin/Public/koriander15-backup`:
 ```
 
 What goes in (`restic_paths`): `/opt/homelab` (all service state), `/etc/netplan`
-and Arcane's volume `<compose_project>_arcane-data`. Before the file backup the
-job dumps every running PostgreSQL container (`pg_dumpall`, user read from the
-container's `POSTGRES_USER`), includes the dumps in the same snapshot and deletes
-the local copies afterwards — a hot copy of a running cluster is not a usable
-backup, the dumps are. No postgres container running means no dumps, not an
+and Arcane's volume `compose_arcane-data` (docker names it
+`<compose_project>_<volume>`, and the project name is pinned to the box's
+`compose` — see *The compose project name* below). `/opt/homelab` covers Paperless
+completely now that its service mounts at the image's own paths:
+`/opt/homelab/paperless/db` (the PostgreSQL cluster),
+`/opt/homelab/paperless/{data,media}` (search index, logs, originals and
+thumbnails) and `/opt/homelab/samba/consume` (the drop folder). Before the file
+backup the job dumps every running PostgreSQL container (`pg_dumpall`, user read
+from the container's `POSTGRES_USER`) — `homelab-paperless-db` included, because
+the dump walks `docker ps` by image name — includes the dumps in the same snapshot
+and deletes the local copies afterwards — a hot copy of a running cluster is not a
+usable backup, the dumps are. No postgres container running means no dumps, not an
 error. Retention follows the other restic jobs in this environment: **30 daily,
 8 weekly, 12 monthly**, pruned on every run.
 
@@ -372,6 +409,27 @@ deploy/
     nginx.conf.j2           # reverse proxy (one server block per subdomain)
                             #   + the one GET-only Arcane status location
     nginx-index.html.j2     # apex entry page: cards, links, live status, themes
+```
+
+### The compose project name
+
+`compose_project` is `compose`, and it is deliberately *not* the container-name
+prefix: every service pins `container_name: homelab-<service>`. The value has to
+match the `com.docker.compose.project` label on the running containers and the
+`<project>_<volume>` names docker already created, because docker keeps both. If it
+does not, the playbook's `docker compose up` sees ~20 unknown containers, tries to
+create them under those fixed names and dies with
+`Conflict. The container name "/homelab-…" is already in use` — the playbook cannot
+converge at all — and `restic_paths` names a volume that no container mounts. On
+this box the stack was brought up with a plain `docker compose up -d` in
+`/opt/homelab/compose`, so compose derived the project from the directory name and
+both `compose_*` and `homelab_*` volume sets exist; `compose_*` is the live one.
+
+Read the truth off the box instead of guessing:
+
+```
+docker inspect homelab-samba --format '{{index .Config.Labels "com.docker.compose.project"}}'
+docker volume ls | grep -E 'arcane-data|windmill_worker'
 ```
 
 ## Usage

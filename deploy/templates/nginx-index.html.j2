@@ -252,7 +252,13 @@ try {
      (/api/containers), so the API key stays on the server and no CORS
      handshake is needed. Without arcane_api_key that location does not exist. */
   var STATUS_URL = {% if arcane_api_key %}'/api/containers'{% else %}null{% endif %};
-  var PROJECT = '{{ compose_project }}';
+  /* Container names are pinned in templates/docker-compose.yml.j2
+     (`container_name: homelab-<service>`) and are deliberately independent of the
+     compose project name, so this is a literal and not compose_project. Lookup
+     order below: the com.docker.compose.service label first (authoritative for
+     anything compose started), this name prefix only as the fallback for a
+     container that carries no such label. */
+  var CONTAINER_PREFIX = 'homelab';
   var REFRESH_MS = 30000;
 
   var cards = Array.prototype.slice.call(document.querySelectorAll('.card[data-service]'));
@@ -335,7 +341,7 @@ try {
         var up = 0;
         cards.forEach(function (card) {
           var svc = card.getAttribute('data-service');
-          var c = byService[svc] || byName[PROJECT + '-' + svc] || null;
+          var c = byService[svc] || byName[CONTAINER_PREFIX + '-' + svc] || null;
           paintCard(card, c);
           var v = verdict(c);
           if (v && (v[0] === 'ok' || v[0] === 'run')) { up += 1; }

@@ -197,6 +197,10 @@
         - "{{ homelab_root }}/pihole/etc"
         - "{{ homelab_root }}/pihole/dns"
         - "{{ homelab_root }}/paperless/data"
+        # MEDIA_ROOT (originals/thumbnails). Ownership is the image's job:
+        # init-folders chowns it to paperless:paperless on start — see the
+        # paperless service in templates/docker-compose.yml.j2.
+        - "{{ homelab_root }}/paperless/media"
         - "{{ homelab_root }}/paperless/db"
         - "{{ homelab_root }}/outline/pgdata"
         - "{{ homelab_root }}/authentik/media"

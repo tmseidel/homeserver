@@ -308,5 +308,15 @@ restic_cron_hour: "2"
 restic_uptime_kuma_url: ""
 
 # ---- misc ---------------------------------------------------------------------
-# Compose project name (prefixes container names).
-compose_project: "homelab"
+# Compose project name. It does NOT prefix the container names — every service in
+# templates/docker-compose.yml.j2 pins `container_name: homelab-<service>` — it
+# names the compose *project*: the com.docker.compose.project label and the
+# `<project>_<volume>` names of the docker-managed volumes.
+#
+# "compose" is the box's existing state, pinned here deliberately. The stack there
+# was brought up with a plain `docker compose up -d` in /opt/homelab/compose, so
+# compose derived the project from the directory name. Anything else (the earlier
+# "homelab") makes the playbook see 20 unknown containers, try to create them all
+# and die on the container_name conflict — and it makes restic_paths below name a
+# stale `homelab_arcane-data` volume that no container mounts any more.
+compose_project: "compose"

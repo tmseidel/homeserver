@@ -91,14 +91,32 @@ services:
       paperless-redis:
         condition: service_started
     environment:
-      PAPERLESS_CONSUME_DIR: /consume
-      PAPERLESS_DATADIR: /data
+      # Deliberately NO path variables here: the image's defaults (DATA_DIR
+      # /usr/src/paperless/data, MEDIA_ROOT /usr/src/paperless/media,
+      # CONSUMPTION_DIR /usr/src/paperless/consume) are bind-mounted below, the
+      # way upstream's compose does it. The old PAPERLESS_CONSUME_DIR and
+      # PAPERLESS_DATADIR were read by NO code path in the image — settings.py
+      # reads PAPERLESS_CONSUMPTION_DIR / _DATA_DIR / _MEDIA_ROOT
+      # (src/paperless/settings/__init__.py, get_path_from_env) — so paperless
+      # silently kept its own anonymous volumes: files dropped into the Samba
+      # share were never consumed, and DB + documents sat outside /opt/homelab,
+      # invisible to the restic job. Setting no path at all removes that class
+      # of typo instead of spelling the three names correctly.
       # Required: without it the container exits with "PAPERLESS_SECRET_KEY is
       # not set or is the default 'change-me' value".
       PAPERLESS_SECRET_KEY: "{{ paperless_secret_key }}"
       PAPERLESS_URL: "{{ paperless_url }}"
       PAPERLESS_REDIS: redis://paperless-redis:6379
-      PAPERLESS_POSTGRES_PASSWORD: "{{ paperless_postgres_password }}"
+      # PostgreSQL, not the image's SQLite fallback: settings/custom.py picks the
+      # engine by the presence of PAPERLESS_DBHOST (no PAPERLESS_DBENGINE needed)
+      # and falls back to SQLite when it is absent — which is why paperless-db
+      # below used to run unused. The password variable is PAPERLESS_DBPASS;
+      # PAPERLESS_POSTGRES_PASSWORD (the previous name) is not a paperless
+      # variable, so the DB password only ever reached the postgres container.
+      PAPERLESS_DBHOST: paperless-db
+      PAPERLESS_DBNAME: paperless
+      PAPERLESS_DBUSER: paperless
+      PAPERLESS_DBPASS: "{{ paperless_postgres_password }}"
       PAPERLESS_TIME_ZONE: "Europe/Berlin"
       # AI features stay off: they need an embedding model on its own endpoint
       # (a chat model answers 501 "does not support embeddings").
@@ -106,9 +124,16 @@ services:
     ports:
       - "{{ bind_addr }}:{{ paperless_port }}:8000"
     volumes:
-      - {{ homelab_root }}/paperless/data:/data
+      # All cross-container state is bind-mounted below /opt/homelab, so a
+      # restore of the restic snapshot brings back database, originals and
+      # thumbnails — not just the drop folder. init-folders in the image chowns
+      # these three trees to paperless:paperless on every start (the app runs as
+      # uid 1000, see init-modify-user), so the host dirs must exist but need no
+      # pre-chowning.
+      - {{ homelab_root }}/paperless/data:/usr/src/paperless/data
+      - {{ homelab_root }}/paperless/media:/usr/src/paperless/media
       # Drop files into the Samba share's `consume` folder to auto-import:
-      - {{ samba_share_root }}/consume:/consume
+      - {{ samba_share_root }}/consume:/usr/src/paperless/consume
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/', timeout=5).status==200 else 1)"]
       interval: 60s
@@ -435,6 +460,13 @@ services:
       MODE: "server"
       # Webhook URLs, share links and OAuth redirects are built from BASE_URL.
       BASE_URL: "{{ windmill_base_url }}"
+      # Windmill's own AI guard refuses AI provider base URLs that resolve to a
+      # private address (SSRF protection), which is exactly what a local LLM
+      # endpoint is. Set on the box by hand and missing from this template until
+      # now — without it the next playbook run silently drops the line and the
+      # in-app AI features lose the private endpoint again. Remove it together
+      # with the local-model usage, not on its own.
+      ALLOW_PRIVATE_AI_BASE_URLS: "true"
     ports:
       - "{{ bind_addr }}:{{ windmill_port }}:8000"
     volumes:
