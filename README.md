@@ -12,9 +12,13 @@ re-running is safe.
 | Paperless-ngx | 8000        | Document management. Auto-imports from the Samba `consume` folder. |
 | Outline       | 3000        | Team wiki. First login = admin; set up a login provider.    |
 | Authentik     | 9000        | IdP / SSO (OIDC). First-run: `/if/flow/initial-setup/`.     |
-| Hermes Agent  | 8642, 9119  | Agent + gateway. OpenAI-compatible API server on 8642, dashboard on 9119 (dashboard off by default). |
-| Arcane        | 3552        | Docker management UI (Portainer alternative). First run: create admin in UI. |
+| Hermes Agent  | 8642        | Agent + gateway. OpenAI-compatible API server on 8642 (its web dashboard is not used). |
+| Arcane        | 3552        | Docker management UI (Portainer alternative). First run: log in as `arcane`, password from `data/initial-admin-password` in its volume (see the container log). |
 | Stirling PDF  | 8081        | PDF toolkit (merge/split/OCR/convert). Login is ON: **admin/stirling** — change it. |
+| llama.cpp     | 8085        | Local LLM on the RTX 3050 6GB + RAM: Qwen3.6-35B-A3B, 64k context, OpenAI-compatible API + chat UI. See *Local LLM*. |
+| SearXNG       | —           | Private metasearch (Google/Bing/DDG/… queried by the box, no API keys). UI on `search`. |
+| MCP: web search | —         | `mcp-searxng`: search + page reader (URL → Markdown) for agents. See *Web search & browsing for agents*. |
+| MCP: browser  | —           | Playwright MCP: headless Chromium agents can drive. Bearer-token gated. |
 | Windmill      | 8001        | Workflow engine / script runner (server + workers + own Postgres). Login: **admin@windmill.dev/changeme** — change it. |
 | nginx         | 80          | Reverse proxy: one subdomain per service (see below).                       |
 | Samba         | 445         | File share `homelab` (contains the Paperless `consume` drop folder). Reached by name, not via nginx. |
@@ -49,13 +53,16 @@ records all point into the void.
 | *(apex)* `koriander15.lan`    | entry page | service cards with links + **live container status** (Arcane API), mobile layout, System/Light/Dark toggle |
 | `doc`                         | Paperless-ngx | nginx → `paperless:8000` |
 | `auth`                        | Authentik   | nginx → `authentik:9000` |
-| `hermes`                      | Hermes Agent | nginx → `hermes:9119` (dashboard, only when `hermes_dashboard: "1"`) |
 | `agent`                       | Hermes Agent API | nginx → `hermes:8642` (OpenAI-compatible, Bearer `hermes_api_key`, SSE unbuffered) |
 | `kb`                          | Outline     | nginx → `outline:3000` |
 | `pdf`                         | Stirling PDF | nginx → `stirling:8080` |
 | `automation`                  | Windmill    | nginx → `windmill-server:8000` (UI + API; generous timeouts, no LSP sidecar) |
 | `dns`                         | Pi-hole     | nginx → `192.168.178.55:8082` (host networking, no compose name) |
 | `container`                   | Arcane      | nginx → `arcane:3552` |
+| `search`                      | SearXNG     | nginx → `searxng:8080` |
+| `mcp-search`                  | mcp-searxng | nginx → `mcp-searxng:3000` (`/mcp`, **Bearer `mcp_auth_token`** checked by nginx and the server) |
+| `mcp-browser`                 | Playwright MCP | nginx → `playwright:8931` (`/mcp`, **Bearer `mcp_auth_token`**; own `browser` network) |
+| `llm`                         | llama.cpp   | nginx → `llm:8080` (OpenAI-compatible `/v1` + chat UI, SSE unbuffered, 30 min timeouts) |
 | `share`                       | **Samba**   | **not proxied** — resolves straight to the box; connect `\\share.koriander15.lan\homelab` |
 
 How it fits together:
@@ -74,7 +81,7 @@ How it fits together:
   127.0.0.11` + a variable in `proxy_pass`), so nginx starts cleanly even if an
   upstream isn't up yet, and recovers automatically when a container restarts.
 - **App URLs** (Paperless `PAPERLESS_URL`, Outline `URL`, Authentik
-  `AUTHENTIK_HOST`, Arcane `APP_URL`) are set to their subdomains, since they
+  `AUTHENTIK_HOST`, Arcane `ARCANE_APP_URL`) are set to their subdomains, since they
   embed links / OAuth redirects / magic-link emails.
 - The direct ports (e.g. `:8080`, `:3552`) keep working too; the subdomains are
   the intended LAN entry point. For HTTPS later, put a TLS-terminating proxy in
@@ -315,7 +322,7 @@ the router UI is reachable by name and nothing in that zone leaves the LAN.
 
 ## Using the agent from other machines
 
-One `hermes` container runs `hermes gateway run`, which serves three surfaces:
+One `hermes` container runs `hermes gateway run`, which serves two surfaces:
 
 - **OpenAI-compatible API** — `http://agent.<box>.<domain>/v1`, ready to use:
   Bearer token = `hermes_api_key` (must be at least 16 characters, otherwise the
@@ -323,11 +330,6 @@ One `hermes` container runs `hermes gateway run`, which serves three surfaces:
   `hermes-agent`. Works with Open WebUI, LobeChat, ChatBox, plain `curl`, …
   nginx disables buffering for this subdomain, so SSE streaming stays live
   (`ttfb` well under a second even on long agent turns).
-- **Web dashboard** — `http://hermes.<box>.<domain>` after setting
-  `hermes_dashboard: "1"`. A non-loopback bind **requires** an auth provider
-  (`HERMES_DASHBOARD_BASIC_AUTH_USERNAME` / `_PASSWORD` / `_SECRET`), otherwise
-  the dashboard fails closed at startup; the old `HERMES_DASHBOARD_INSECURE`
-  escape hatch is a documented no-op.
 - **Messaging bots** (Telegram, Discord, Slack, Matrix, …) — needs a bot token
   from the provider: `docker exec -it homelab-hermes hermes gateway setup`, then
   restart the container. The gateway **denies unknown senders** unless they are
@@ -338,12 +340,119 @@ backend inside the container is `local` (the gateway logs a warning about exactl
 that). Keep the port LAN-only — it is bound to `127.0.0.1` and only reachable
 through nginx. A sandboxed backend (`terminal.backend: docker`) is the next step.
 
+## Local LLM (llama.cpp)
+
+A general-purpose model for the LAN, served by `llama-server` (image
+`ghcr.io/ggml-org/llama.cpp:server-cuda`) as the `llm` service:
+
+- **Model:** [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF),
+  Unsloth's `UD-Q4_K_XL` quant (22.4 GB, Apache-2.0), **64k context**
+  (`llm_ctx_size`; the model supports 256K natively). It is a Mixture-of-Experts
+  model: 35B parameters in total, ~3B active per token. That is what makes it fit
+  a **6 GB** card: attention, shared weights and the KV cache sit on the GPU, the
+  routed experts in system RAM. Its hybrid attention (only every 4th layer keeps a
+  full KV cache) keeps 64k of context small — and the cache is q8_0 on top.
+- **GPU/RAM split:** llama.cpp's `--fit` (on by default) picks how many expert
+  layers move to RAM so the rest fills the free VRAM with a 1 GiB margin. Pin it
+  with `llm_n_cpu_moe` once you have benchmarked it (`docker exec homelab-llm
+  llama-bench …`); lower = more on the GPU = faster.
+- **Memory:** ~22 GB of RAM for the weights (page cache, shared with nothing
+  else) on top of the ~6 GB the rest of the stack uses. Expect roughly
+  10–20 tokens/s generation on this box; prefilling a full 64k prompt takes
+  minutes, hence nginx's 30-minute timeouts on this subdomain.
+- **First start:** the weights are downloaded from Hugging Face into
+  `llm_models_dir` (`/opt/homelab/llm/models`); the healthcheck allows an hour for
+  that. The directory is excluded from the restic backup — it is re-downloadable.
+- **Use it:** chat UI at `http://llm.<box>.<domain>`, API base URL
+  `http://llm.<box>.<domain>/v1`, model `qwen3.6-35b-a3b` (`llm_alias`). Keyless
+  unless `llm_api_key` is set in `secrets.yml`. To make it Hermes' model, set
+  `hermes_model_base_url: "http://llm:8080/v1"` and
+  `hermes_model_name: "qwen3.6-35b-a3b"`.
+- **Text only:** `--no-mmproj` keeps the vision projector (~0.9 GB) off the
+  6 GB card. Drop that line in the compose template for image input.
+
+**Driver.** The playbook installs Ubuntu's prebuilt, Canonical-signed modules
+(`linux-modules-nvidia-<branch>-generic` + `nvidia-headless-no-dkms-<branch>`,
+branch `nvidia_driver_branch`) — they load with **Secure Boot on**, no DKMS build
+or MOK enrolment — plus NVIDIA's container toolkit, and registers the `nvidia`
+runtime with Docker (one Docker restart: DNS/DHCP blip of a few seconds). The
+first install needs **one reboot**, because `nouveau` holds the card until then:
+the playbook says so, brings the stack up without `llm`, and the run after the
+reboot adds it — the service is only rendered once `nvidia-smi` answers.
+
+## Web search & browsing for agents (MCP)
+
+Three containers give every agent on the LAN web access without any API key
+or account — the box queries the search engines itself:
+
+- **SearXNG** (`searxng`, AGPL-3.0) — the metasearch engine. Humans can use it
+  directly at `http://search.<box>.<domain>`. Settings are deltas to the image
+  defaults (`templates/searxng-settings.yml.j2`): JSON output on (the MCP server
+  needs it; without it every query is a 403), bot-detection limiter off (LAN only).
+- **mcp-searxng** (`mcp-search`, MIT) — tools `searxng_web_search`,
+  `searxng_search_suggestions`, `searxng_instance_info` and `web_url_read`
+  (fetch a page as Markdown — enough "browsing" for most static pages).
+  Runs hardened (own bearer check + Host/Origin allowlists).
+- **Playwright MCP** (`mcp-browser`, Apache-2.0, Microsoft) — a real headless
+  Chromium for JavaScript-heavy or interactive pages: `browser_navigate`,
+  `browser_snapshot` (accessibility tree), `browser_click`, `browser_type`,
+  `browser_fill_form`, screenshots, … `--isolated`: each client gets a fresh,
+  in-memory profile.
+
+**Connect an agent:** Streamable HTTP, URL `http://mcp-search.<box>.<domain>/mcp`
+and/or `http://mcp-browser.<box>.<domain>/mcp`, header
+`Authorization: Bearer <mcp_auth_token>` (`ansible-vault view
+deploy/group_vars/all/secrets.yml`). For example (Claude Code / most JSON configs):
+
+```json
+{
+  "mcpServers": {
+    "web-search": { "type": "http", "url": "http://mcp-search.koriander15.lan/mcp",
+                    "headers": { "Authorization": "Bearer <mcp_auth_token>" } },
+    "browser":    { "type": "http", "url": "http://mcp-browser.koriander15.lan/mcp",
+                    "headers": { "Authorization": "Bearer <mcp_auth_token>" } }
+  }
+}
+```
+
+**From llama.cpp's chat UI** (`http://llm.<box>.<domain>`): both servers are
+**preconfigured for everyone** — `templates/llm-ui-config.json.j2` is passed as
+`--ui-config-file`, and the UI copies it (token header included) into a browser's
+settings on that browser's **first visit**. A browser that used the chat page
+before keeps its own list: delete any manually added copies and press *Reset to
+Default* in the settings. Changes to the template only reach new browsers (or a
+reset). By hand: Settings → MCP, transport *Streamable HTTP*, custom header
+`Authorization` = `Bearer <mcp_auth_token>`; leave the CORS proxy off (it refuses
+private addresses).
+
+Trade-off, decided deliberately: these defaults are served from `/props` to
+anyone who opens the chat page (it has no login), so **the MCP token is
+readable by the whole LAN** — everyone on the network can use both MCP servers,
+including the browser container. Keep the token out of anything else, and if
+the chat page ever gets an `llm_api_key` or leaves the LAN, revisit this. The browser calls the MCP subdomains cross-origin, so nginx
+answers the CORS preflight itself (before the token check) for the origins in
+`mcp_cors_origins` — the chat UI's by default — and mcp-searxng allows the same
+origins. Another browser-based client needs its origin added there.
+
+**Security.** Playwright MCP has *no authentication of its own*, and its
+`browser_run_code_unsafe` tool runs arbitrary JavaScript in its container — so
+the token is the boundary: nginx returns 401 without it (the playbook refuses
+to run with a token shorter than 32 characters), and there is no published
+port. The container is on its own `browser` network shared only with nginx: it
+cannot resolve or reach the databases and apps. It *can* still reach the
+internet and the LAN by IP (it is a browser), so treat the token like a shell
+login. Rotate it in the vault and re-run the playbook.
+
+**Context size.** A full `browser_snapshot` of a big page is large (Wikipedia's
+"Coriander" article: ~180k characters) — more than the local LLM's 64k tokens.
+Prefer `web_url_read` (Markdown, capped) or `browser_find` on long pages.
+
 ## Secrets (ansible-vault)
 
 Every credential lives in `deploy/group_vars/all/secrets.yml`, encrypted with
-ansible-vault: 17 values (Pi-hole/Paperless/Outline/authentik/Windmill database
+ansible-vault: 19 values (Pi-hole/Paperless/Outline/authentik/Windmill database
 and app secrets, the Hermes API key, Arcane's API + encryption keys, the Samba
-password and the restic password).
+password, the restic password, the MCP bearer token and SearXNG's secret key).
 
 Why encrypted in git instead of "just don't commit it": the repository is
 **public** on GitHub, so the values must not be in plaintext — and a git-ignored
@@ -557,7 +666,8 @@ docker volume ls | grep -E 'arcane-data|windmill_worker'
 - SSH access to the box as `ansible_user` (`tom`) **and passwordless sudo for
   that user** — the play escalates with `become: true`. `deploy/bootstrap-sudo.sh`
   sets that up; see *Usage* step 3.
-- A Debian/Ubuntu target with Docker (the RTX 3050 in the reference box is no
-  longer used — nothing in this stack needs a GPU).
+- A Debian/Ubuntu target with Docker. The local LLM (`llm_enabled`, on by
+  default) needs an NVIDIA card — the reference box's RTX 3050 6GB; the playbook
+  installs the driver and the container toolkit itself (see *Local LLM*).
 - ~9 GB free disk for the container images (Windmill ~5.8 GB, Stirling PDF
   ~3.4 GB).

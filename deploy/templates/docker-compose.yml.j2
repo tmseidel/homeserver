@@ -106,6 +106,11 @@ services:
       # not set or is the default 'change-me' value".
       PAPERLESS_SECRET_KEY: "{{ paperless_secret_key }}"
       PAPERLESS_URL: "{{ paperless_url }}"
+      # With PAPERLESS_URL set, ALLOWED_HOSTS defaults to that one name, and the
+      # healthcheck below (Host: 127.0.0.1:8000) gets DisallowedHost -> 400 ->
+      # "unhealthy". Keep the URL's host (paperless_url, group_vars) and add
+      # the loopback names.
+      PAPERLESS_ALLOWED_HOSTS: "doc.{{ rp_box_name }}.{{ rp_domain }},127.0.0.1,localhost"
       PAPERLESS_REDIS: redis://paperless-redis:6379
       # PostgreSQL, not the image's SQLite fallback: settings/custom.py picks the
       # engine by the presence of PAPERLESS_DBHOST (no PAPERLESS_DBENGINE needed)
@@ -357,7 +362,7 @@ services:
     container_name: homelab-hermes
     restart: unless-stopped
     # The image's ENTRYPOINT is a dispatch script that starts s6-overlay
-    # supervision (gateway + optional dashboard); the command tells it what to
+    # supervision (gateway); the command tells it what to
     # run. We do NOT override the entrypoint — that would drop the supervision
     # layer and lose the crash-restart behavior the docs describe.
     command: ["hermes", "gateway", "run"]
@@ -365,7 +370,9 @@ services:
       API_SERVER_ENABLED: "{{ hermes_api_enabled }}"
       API_SERVER_HOST: "{{ hermes_api_host }}"
       API_SERVER_KEY: "{{ hermes_api_key }}"
-      HERMES_DASHBOARD: "{{ hermes_dashboard }}"
+      # The image's web dashboard stays off: it is not used, has no route and no
+      # published port (pinned, so a changed image default cannot enable it).
+      HERMES_DASHBOARD: "0"
 {% if hermes_model_base_url %}
       # OpenAI-compatible endpoint for the agent — the documented env override for
       # a custom endpoint (it wins over Hermes' own .env). The model ID is a
@@ -377,7 +384,6 @@ services:
 {% endif %}
     ports:
       - "{{ bind_addr }}:{{ hermes_port_api }}:8642"
-      - "{{ bind_addr }}:{{ hermes_port_dashboard }}:9119"
     volumes:
       - {{ hermes_data_dir }}:/opt/data
 
@@ -566,10 +572,13 @@ services:
     # (matters for self-upgrades).
     cgroup: host
     environment:
-      APP_URL: "http://container.{{ rp_box_name }}.{{ rp_domain }}"
+      # ARCANE_-prefixed since the 2026-11 image: the bare APP_URL /
+      # ENCRYPTION_KEY now abort startup ("legacy environment variables are no
+      # longer read").
+      ARCANE_APP_URL: "http://container.{{ rp_box_name }}.{{ rp_domain }}"
       PUID: "{{ arcane_puid }}"
       PGID: "{{ arcane_pgid }}"
-      ENCRYPTION_KEY: "{{ arcane_encryption_key }}"
+      ARCANE_ENCRYPTION_KEY: "{{ arcane_encryption_key }}"
 {% if arcane_use_socket_proxy %}
       DOCKER_HOST: "tcp://docker-socket-proxy:2375"
 {% endif %}
@@ -620,6 +629,10 @@ services:
     volumes:
       - {{ homelab_root }}/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - {{ homelab_root }}/nginx/index.html:/usr/share/nginx/html/index.html:ro
+    # default = every other service; browser = Playwright's own network.
+    networks:
+      - default
+      - browser
     depends_on:
       - pihole
       - paperless
@@ -666,9 +679,187 @@ services:
     volumes:
       - {{ samba_share_root }}:{{ samba_share_container_path }}
 
+  # =====================================================================
+  #  SearXNG  —  self-hosted metasearch (UI on search.<box>, JSON API for
+  #  the MCP server). Settings: templates/searxng-settings.yml.j2.
+  # =====================================================================
+  searxng:
+    image: {{ searxng_image }}
+    container_name: homelab-searxng
+    restart: unless-stopped
+    environment:
+      SEARXNG_BASE_URL: "http://search.{{ rp_box_name }}.{{ rp_domain }}/"
+    volumes:
+      - {{ searxng_config_dir }}:/etc/searxng
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null || exit 1"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # =====================================================================
+  #  mcp-searxng  —  MCP server for agents: web search (via SearXNG) and
+  #  page reading (URL -> Markdown). Streamable HTTP on /mcp, reached via
+  #  nginx (mcp-search.<box>), which checks the bearer token first; the
+  #  server checks it again (hardened mode).
+  # =====================================================================
+  mcp-searxng:
+    image: {{ mcp_searxng_image }}
+    container_name: homelab-mcp-searxng
+    restart: unless-stopped
+    depends_on:
+      - searxng
+    environment:
+      SEARXNG_URL: "http://searxng:8080"
+      MCP_HTTP_PORT: "3000"
+      MCP_HTTP_HOST: "0.0.0.0"
+      MCP_HTTP_HARDEN: "true"
+      MCP_HTTP_AUTH_TOKEN: "{{ mcp_auth_token }}"
+      MCP_HTTP_ALLOWED_HOSTS: "mcp-search.{{ rp_box_name }}.{{ rp_domain }}"
+      # Hardening refuses to start without it. Agents send no Origin at all;
+      # browser-based clients (mcp_cors_origins, e.g. llama.cpp's chat UI)
+      # do, and are rejected with 403 unless listed.
+      MCP_HTTP_ALLOWED_ORIGINS: "{{ (['http://mcp-search.' ~ rp_box_name ~ '.' ~ rp_domain] + mcp_cors_origins) | join(',') }}"
+      # Exactly one hop (nginx), so per-client limits see the real client IP.
+      MCP_HTTP_TRUST_PROXY: "1"
+      # Fewer, shorter results: friendlier to the local model's context.
+      SEARXNG_MAX_RESULTS: "10"
+
+  # =====================================================================
+  #  Playwright MCP  —  headless Chromium for agents (navigate, click,
+  #  type, snapshot). NO authentication of its own, and its
+  #  browser_run_code_unsafe tool runs arbitrary code in this container:
+  #  only reachable through nginx's bearer check (mcp-browser.<box>), no
+  #  published port, its own network (no route to the databases), no
+  #  volumes, capped memory. --isolated: every client gets a fresh,
+  #  in-memory profile (no cookies survive, no cross-client leakage).
+  # =====================================================================
+  playwright:
+    image: {{ playwright_mcp_image }}
+    container_name: homelab-playwright
+    restart: unless-stopped
+    init: true
+    entrypoint: ["node"]
+    command:
+      - /app/cli.js
+      - --headless
+      - --browser
+      - chromium
+      - --no-sandbox
+      - --isolated
+      - --port
+      - "8931"
+      - --host
+      - "0.0.0.0"
+      # Host-header allowlist (DNS-rebinding guard): the name nginx forwards.
+      - --allowed-hosts
+      - "mcp-browser.{{ rp_box_name }}.{{ rp_domain }}"
+    networks:
+      - browser
+    mem_limit: {{ playwright_mem_limit_gib }}g
+    shm_size: 1g
+{% if llm_enabled and llm_gpu_ready | default(false) %}
+
+  # =====================================================================
+  #  llama.cpp server  —  local LLM on the RTX 3050 (6 GB) + system RAM
+  #  OpenAI-compatible API on /v1, built-in chat UI on /. The model is
+  #  pulled from Hugging Face on first start (~22 GB, see the healthcheck's
+  #  start_period). Rendered only once the host's NVIDIA driver answers
+  #  (the playbook checks nvidia-smi): a GPU reservation on a box without a
+  #  driver fails `compose up` for the whole stack.
+  # =====================================================================
+  llm:
+    image: {{ llm_image }}
+    container_name: homelab-llm
+    restart: unless-stopped
+    environment:
+      LLAMA_CACHE: /models
+    command:
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8080"
+      - -hf
+      - "{{ llm_hf_model }}"
+      - --alias
+      - "{{ llm_alias }}"
+      - --ctx-size
+      - "{{ llm_ctx_size }}"
+      # One slot: the whole context belongs to one request (more slots split it).
+      - --parallel
+      - "1"
+{% if llm_n_cpu_moe | string | length > 0 %}
+      # Pinned split: every layer on the GPU, the routed experts of the first
+      # N layers back in RAM.
+      - --n-gpu-layers
+      - "999"
+      - --n-cpu-moe
+      - "{{ llm_n_cpu_moe }}"
+{% else %}
+      # No -ngl / --n-cpu-moe on purpose: llama.cpp's --fit (on by default)
+      # only tunes what the user left unset, and moves experts to RAM until
+      # the model + KV cache fit the free VRAM with this margin left over.
+      - --fit-target
+      - "{{ llm_fit_target_mib }}"
+{% endif %}
+      # Read the whole model into RAM instead of mmap: llama.cpp warns that
+      # CPU-side expert tensors with mmap are slower (measured: ~5-9% here).
+      # Costs ~22 GB of non-reclaimable RAM instead of page cache.
+      - --load-mode
+      - "{{ llm_load_mode }}"
+      - --flash-attn
+      - "on"
+      # q8_0 KV cache: half the VRAM of f16 at no measurable quality cost.
+      - --cache-type-k
+      - q8_0
+      - --cache-type-v
+      - q8_0
+      - --threads
+      - "{{ llm_threads }}"
+      # The model's own chat template (tool calls, reasoning) from the GGUF.
+      - --jinja
+      # -hf would also fetch the vision projector (mmproj, ~0.9 GB) and put it on
+      # the 6 GB card, where it costs expert layers. Text only; drop this line
+      # for image input.
+      - --no-mmproj
+      # Chat UI defaults for every NEW browser: the homelab MCP servers
+      # (templates/llm-ui-config.json.j2). Applied once per browser.
+      - --ui-config-file
+      - /config/ui-config.json
+{% if llm_api_key | default('') %}
+      - --api-key
+      - "{{ llm_api_key }}"
+{% endif %}
+    ports:
+      - "{{ bind_addr }}:{{ llm_port }}:8080"
+    volumes:
+      - {{ llm_models_dir }}:/models
+      - {{ homelab_root }}/llm/ui-config.json:/config/ui-config.json:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      # The first start downloads ~22 GB before /health answers.
+      start_period: 60m
+{% endif %}
+
 # =====================================================================
 #  Top-level named volumes (managed by docker; created automatically).
 # =====================================================================
+networks:
+  # Playwright MCP + nginx only: whatever runs in the browser container cannot
+  # resolve or reach the databases and apps on the default network.
+  browser:
+
 volumes:
   arcane-data:
   windmill_worker_cache:

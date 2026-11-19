@@ -1,0 +1,30 @@
+# SearXNG settings (rendered by Ansible from deploy/templates/searxng-settings.yml.j2).
+# Only the deltas to SearXNG's shipped defaults — everything else (engines,
+# categories, UI) comes from the image's settings.yml.
+use_default_settings: true
+
+general:
+  instance_name: "{{ rp_box_name }} search"
+
+server:
+  base_url: "http://search.{{ rp_box_name }}.{{ rp_domain }}/"
+  secret_key: "{{ searxng_secret_key }}"
+  # The limiter (bot detection) needs a Valkey/Redis and is meant for public
+  # instances. This one is LAN-only, and its main client is the MCP server,
+  # which would trip it.
+  limiter: false
+  image_proxy: false
+
+search:
+  # json is what mcp-searxng asks for; without it every agent query is a 403.
+  formats:
+    - html
+    - json
+  safe_search: 0
+  autocomplete: ""
+
+ui:
+  default_theme: simple
+  # Follows the OS, like the entry page.
+  theme_args:
+    simple_style: auto

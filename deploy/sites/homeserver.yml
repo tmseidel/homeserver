@@ -38,6 +38,10 @@
           # Opens the restic repository on the backup share (generate, don't
           # invent: it is the only thing that makes the snapshots readable).
           - (restic_password | default('')) | length >= 16
+          # nginx gates the MCP endpoints with it; an empty token would let
+          # `Authorization: Bearer ` through to a browser that runs any code.
+          - (mcp_auth_token | default('')) | length >= 32
+          - (searxng_secret_key | default('')) | length >= 32
         fail_msg: >-
           Container secrets are missing or still placeholders. They live in
           deploy/group_vars/all/secrets.yml (ansible-vault encrypted, loaded
@@ -45,7 +49,8 @@
           template for that file is deploy/secrets.example.yml.
           Expected: outline_secret_key (exactly 64 hex chars),
           outline_utils_secret (>=16), paperless_secret_key (>=32),
-          authentik_secret_key (>=50), restic_password (>=16).
+          authentik_secret_key (>=50), restic_password (>=16),
+          mcp_auth_token (>=32), searxng_secret_key (>=32).
           Generate each with `openssl rand -hex 32`, then
           `ansible-vault edit deploy/group_vars/all/secrets.yml`.
         success_msg: "Container secrets are well-formed."
@@ -138,6 +143,99 @@
         append: true
       tags: [docker]
 
+    # =====================================================================
+    #  BLOCK 1b — NVIDIA driver + container toolkit (local LLM)
+    #  Ubuntu's prebuilt, Canonical-signed kernel modules: they load with
+    #  Secure Boot on, without DKMS or a MOK enrolment. The first install
+    #  needs ONE reboot (nouveau holds the card until then); the llm service
+    #  is only rendered into compose once nvidia-smi answers, so the rest of
+    #  the stack comes up regardless.
+    # =====================================================================
+    - name: Install the NVIDIA driver (headless, signed prebuilt modules)
+      when: llm_enabled
+      ansible.builtin.apt:
+        name:
+          - "linux-modules-nvidia-{{ nvidia_driver_branch }}-generic"
+          - "nvidia-headless-no-dkms-{{ nvidia_driver_branch }}"
+          # nvidia-smi; the utils package carries no -open suffix.
+          - "nvidia-utils-{{ nvidia_driver_branch | regex_replace('-open$', '') }}"
+        state: present
+        update_cache: true
+        # Refresh at most hourly: archive.ubuntu.com stalls intermittently, and
+        # an unconditional `apt update` per run hung the play for many minutes.
+        cache_valid_time: 3600
+      tags: [gpu]
+
+    # nvidia-container-toolkit is not in Ubuntu's archive — NVIDIA's own repo.
+    - name: Fetch the NVIDIA container toolkit GPG key
+      when: llm_enabled
+      ansible.builtin.get_url:
+        url: https://nvidia.github.io/libnvidia-container/gpgkey
+        dest: /etc/apt/keyrings/nvidia-container-toolkit.asc
+        mode: "0644"
+      tags: [gpu]
+
+    - name: Add the NVIDIA container toolkit apt repository
+      when: llm_enabled
+      ansible.builtin.apt_repository:
+        repo: >-
+          deb [signed-by=/etc/apt/keyrings/nvidia-container-toolkit.asc]
+          https://nvidia.github.io/libnvidia-container/stable/deb/$(ARCH) /
+        filename: nvidia-container-toolkit
+        state: present
+        update_cache: true
+      tags: [gpu]
+
+    - name: Install the NVIDIA container toolkit
+      when: llm_enabled
+      ansible.builtin.apt:
+        name: nvidia-container-toolkit
+        state: present
+      tags: [gpu]
+
+    - name: Check whether Docker already knows the nvidia runtime
+      when: llm_enabled
+      ansible.builtin.command: grep -q nvidia /etc/docker/daemon.json
+      register: docker_nvidia_runtime
+      changed_when: false
+      failed_when: false
+      tags: [gpu]
+
+    - name: Register the nvidia runtime with Docker and restart it
+      # Right here, not as a handler: `compose up` further down needs the
+      # runtime for the GPU reservation. Containers come back on their own
+      # (restart: unless-stopped) — DNS/DHCP blip for a few seconds.
+      when: llm_enabled and docker_nvidia_runtime.rc != 0
+      ansible.builtin.shell: |
+        set -e
+        nvidia-ctk runtime configure --runtime=docker
+        systemctl restart docker
+      changed_when: true
+      tags: [gpu]
+
+    - name: Check whether the NVIDIA driver is loaded
+      when: llm_enabled
+      ansible.builtin.command: nvidia-smi -L
+      register: nvidia_smi
+      changed_when: false
+      failed_when: false
+      tags: [gpu]
+
+    - name: Record whether the GPU is usable (gates the llm service in compose)
+      ansible.builtin.set_fact:
+        llm_gpu_ready: "{{ llm_enabled and (nvidia_smi.rc | default(1)) == 0 }}"
+      tags: [always]
+
+    - name: Warn that a reboot is needed before the LLM can start
+      when: llm_enabled and not llm_gpu_ready
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: the NVIDIA driver is installed but not loaded (nouveau still
+          holds the card). The stack comes up WITHOUT the llm service. Reboot the
+          box once (sudo reboot) and re-run the playbook. nvidia-smi said:
+          {{ (nvidia_smi.stderr | default('') ~ nvidia_smi.stdout | default('')) | trim }}
+      tags: [gpu]
+
 
     - name: Check whether the box's own address is a DHCP lease
       # This box IS the LAN's DHCP server, and dnsmasq cannot hand out its own
@@ -208,6 +306,7 @@
         - "{{ homelab_root }}/authentik/db"
         - "{{ homelab_root }}/windmill/pgdata"
         - "{{ homelab_root }}/nginx"
+        - "{{ llm_models_dir }}"
 
     - name: Create Stirling PDF's state directories as its container user
       # The image runs as PUID/PGID, so the bind-mounted dirs have to belong to
@@ -243,6 +342,35 @@
         src: "{{ playbook_dir }}/../templates/docker-compose.yml.j2"
         dest: "{{ compose_dir }}/docker-compose.yml"
         mode: "0644"
+
+    - name: Create SearXNG's config directory as its container user
+      # The image's entrypoint chowns /etc/searxng to searxng (977) on every
+      # start; owning it that way here keeps the next run from "changing" it back.
+      ansible.builtin.file:
+        path: "{{ searxng_config_dir }}"
+        state: directory
+        owner: "977"
+        group: "977"
+        mode: "0750"
+
+    - name: Render SearXNG's settings (JSON output for the MCP server, limiter off)
+      # 0640: carries secret_key.
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../templates/searxng-settings.yml.j2"
+        dest: "{{ searxng_config_dir }}/settings.yml"
+        owner: "977"
+        group: "977"
+        mode: "0640"
+      notify: restart searxng
+
+    - name: Render the chat UI defaults for llama.cpp (preconfigured MCP servers)
+      # 0644 on purpose: llama-server runs as a non-root user and serves this
+      # file's content to every browser anyway (see the template header).
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../templates/llm-ui-config.json.j2"
+        dest: "{{ homelab_root }}/llm/ui-config.json"
+        mode: "0644"
+      notify: restart llm
 
     - name: Render the nginx reverse proxy configuration
       # 0640: the rendered file carries the Arcane API key (the /api/containers
@@ -542,6 +670,9 @@
           - cifs-utils
         state: present
         update_cache: true
+        # Refresh at most hourly: archive.ubuntu.com stalls intermittently, and
+        # an unconditional `apt update` per run hung the play for many minutes.
+        cache_valid_time: 3600
       tags: [backup]
 
     - name: Ensure cron is installed (the daily backup runs from cron)
@@ -693,7 +824,7 @@
           - "3) Authentik (http://auth.{{ rp }}/if/flow/initial-setup/): create your admin user."
           - "   Use it as the OIDC/SSO provider for Outline and anything else."
           - ""
-          - "4) Hermes Agent (http://hermes.{{ rp }} / API :{{ hermes_port_api }}): run the one-time setup wizard to add your model provider, API keys + chat platform:"
+          - "4) Hermes Agent (API http://agent.{{ rp }}/v1): run the one-time setup wizard to add your model provider, API keys + chat platform:"
           - "     docker run -it --rm -v {{ homelab_root }}/hermes:/opt/data {{ hermes_image }} setup"
           - "   In-repo alternative: set hermes_model_base_url (+ hermes_model_api_key in"
           - "   group_vars — the playbook then wires OPENAI_BASE_URL into the container,"
@@ -702,10 +833,17 @@
           - "   The API server is usable right away: http://agent.{{ rp }}/v1, Bearer"
           - "   hermes_api_key, model 'hermes-agent' (bots need 'hermes gateway setup')."
           - ""
+          - "4b) Local LLM (http://llm.{{ rp }}, API http://llm.{{ rp }}/v1, model '{{ llm_alias }}'):"
+          - "   {{ 'running — the first start downloads the model (~22 GB): docker logs -f homelab-llm' if llm_gpu_ready else 'NOT started yet: reboot the box once (NVIDIA driver) and re-run the playbook.' }}"
+          - ""
+          - "4c) Web search + browser for agents (MCP, Streamable HTTP, header 'Authorization: Bearer <mcp_auth_token>'):"
+          - "     http://mcp-search.{{ rp }}/mcp   (search + page reader)    http://mcp-browser.{{ rp }}/mcp   (headless Chromium)"
+          - "     Search UI for people: http://search.{{ rp }}"
+          - ""
           - "5) Samba: connect to \\\\share.{{ rp }}\\{{ samba_share_name }} as '{{ samba_user }}' / the password from group_vars (or by IP: \\\\{{ rp_box_ip }}\\{{ samba_share_name }})."
           - "   (SMB is NOT proxied — the name resolves straight to the box via Pi-hole.)"
           - ""
-          - "6) Arcane (http://container.{{ rp }}): open the UI and create your admin account (first-run, no pre-seeded credentials)."
+          - "6) Arcane (http://container.{{ rp }}): log in as arcane with the generated password: sudo cat /var/lib/docker/volumes/{{ compose_project }}_arcane-data/_data/initial-admin-password (changed on first login)."
           - "   Entry-page status comes from Arcane: create an API key (Environments -> Local Docker) and set arcane_api_key in group_vars; the page shows 'status unavailable' until then."
           - ""
           - "7) Stirling PDF (http://pdf.{{ rp }}): login is ON by default — the image"
@@ -741,6 +879,22 @@
       ansible.builtin.shell: |
         docker ps --filter name=homelab-nginx --filter status=running -q | grep -q . \
           && docker restart homelab-nginx || true
+      changed_when: true
+
+    - name: restart llm
+      # Reads --ui-config-file at startup only. Reloading the model takes
+      # about a minute; skipped while the container is not running.
+      ansible.builtin.shell: |
+        docker ps --filter name=homelab-llm --filter status=running -q | grep -q . \
+          && docker restart homelab-llm || true
+      changed_when: true
+
+    - name: restart searxng
+      # Same bind-mount/inode story as nginx; skipped while not running (first
+      # run: compose creates it with the new file).
+      ansible.builtin.shell: |
+        docker ps --filter name=homelab-searxng --filter status=running -q | grep -q . \
+          && docker restart homelab-searxng || true
       changed_when: true
 
     - name: restart docker

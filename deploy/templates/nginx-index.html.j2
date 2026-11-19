@@ -120,6 +120,22 @@ try {
   .copy:hover, .copy:focus-visible { color: var(--accent); border-color: var(--accent); }
   .copy.done { color: var(--ok); border-color: var(--ok); }
 
+  /* ---- groups ---- */
+  .group + .group { margin-top: 26px; }
+  .gtitle {
+    margin: 0 0 10px; font-size: 12px; font-weight: 700; color: var(--muted);
+    text-transform: uppercase; letter-spacing: .08em;
+  }
+  /* API endpoints are not pages: no lift on hover, the copy button is the action. */
+  @media (hover: hover) { .card.api:hover { transform: none; border-color: var(--border); } }
+  .ep { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-size: 12px; color: var(--muted); }
+  .ep code { font-size: 11.5px; background: var(--off-bg); padding: 1px 6px; border-radius: 5px; overflow-wrap: anywhere; }
+  .ep .tag {
+    font-size: 10px; font-weight: 800; letter-spacing: .06em; color: var(--accent);
+    border: 1px solid currentColor; border-radius: 5px; padding: 0 5px;
+  }
+  .ep .sep { opacity: .6; }
+
   footer.page {
     display: flex; flex-wrap: wrap; gap: 6px 16px; justify-content: space-between;
     margin-top: 24px; padding-top: 14px; border-top: 1px solid var(--border);
@@ -162,39 +178,66 @@ try {
     </div>
   </header>
 
-  <main class="grid">
+  <main>
 {% set port = '' if rp_http_port | int == 80 else ':' ~ rp_http_port %}
-{% for sub, upstream in rp_subdomains.items() %}
-{% set meta = rp_services.get(sub, {}) %}
-{% set url = 'http://' ~ sub ~ '.' ~ rp_box_name ~ '.' ~ rp_domain ~ port ~ '/' %}
-    <article class="card" data-service="{{ meta.get('service', sub) }}">
-      <a class="hit" href="{{ url }}" aria-label="Open {{ sub }}.{{ rp_box_name }}.{{ rp_domain }}"></a>
+{% set zone = rp_box_name ~ '.' ~ rp_domain %}
+{#- One card. `api` set = an endpoint for clients, not a page: no link, the
+    endpoint + required auth are shown and `copy` yields the full URL. -#}
+{% macro card(sub, meta, desc, upstream) %}
+{% set base = 'http://' ~ sub ~ '.' ~ zone ~ port %}
+{% set url = base ~ meta.get('api', '/') %}
+    <article class="card{{ ' api' if meta.get('api') }}" data-service="{{ meta.get('service', sub) }}">
+{% if not meta.get('api') %}
+      <a class="hit" href="{{ url }}" aria-label="Open {{ sub }}.{{ zone }}"></a>
+{% endif %}
       <div class="row">
         <span class="icon" aria-hidden="true">{{ meta.get('icon', '&bull;') }}</span>
         <span class="chip" data-state="pending"><i aria-hidden="true"></i><span class="ctext">checking</span></span>
       </div>
-      <h2 class="name">{{ sub }}<span class="zone">.{{ rp_box_name }}.{{ rp_domain }}</span></h2>
-      <p class="desc">{{ rp_labels[sub] }}</p>
+      <h2 class="name">{{ sub }}<span class="zone">.{{ zone }}</span></h2>
+      <p class="desc">{{ desc }}</p>
+{% if meta.get('api') %}
+      <p class="ep"><span class="tag">API</span><code>{{ meta.get('api') }}</code>{% if meta.get('auth') %}<span class="sep">&middot;</span><code>{{ meta.get('auth') }}</code>{% endif %}</p>
+{% endif %}
       <div class="foot">
         <span class="stext">{{ upstream }}</span>
-        <button class="copy" type="button" data-copy="{{ url }}" aria-label="Copy the link to {{ sub }}.{{ rp_box_name }}.{{ rp_domain }}">copy</button>
+        <button class="copy" type="button" data-copy="{{ url }}" aria-label="Copy {{ 'the endpoint URL of' if meta.get('api') else 'the link to' }} {{ sub }}.{{ zone }}">copy{{ ' URL' if meta.get('api') }}</button>
       </div>
     </article>
-{% endfor %}
+{% endmacro %}
 {% set sh = rp_services.get('share', {}) %}
+{% set others = [] %}
+{% for sub in rp_subdomains if rp_services.get(sub, {}).get('group') not in rp_groups %}{% set _ = others.append(sub) %}{% endfor %}
+{% for group in rp_groups + (['Other'] if others else []) %}
+    <section class="group" aria-labelledby="g{{ loop.index }}">
+      <h3 class="gtitle" id="g{{ loop.index }}">{{ group }}</h3>
+      <div class="grid">
+{#- Card order = rp_services order (the curated one); ungrouped subdomains
+    land under "Other" in rp_subdomains order. -#}
+{% for sub in (others if group == 'Other' else rp_services.keys() | list) %}
+{% set meta = rp_services.get(sub, {}) %}
+{% if sub in rp_subdomains and (group == 'Other' or meta.get('group') == group) %}
+{{ card(sub, meta, rp_labels[sub], rp_subdomains[sub]) }}
+{%- endif %}
+{% endfor %}
+{% if sh.get('group', 'Apps') == group %}
     <article class="card" data-service="{{ sh.get('service', 'samba') }}">
-      <a class="hit" href="smb://share.{{ rp_box_name }}.{{ rp_domain }}/" aria-label="Open the Samba share"></a>
+      <a class="hit" href="smb://share.{{ zone }}/" aria-label="Open the Samba share"></a>
       <div class="row">
         <span class="icon" aria-hidden="true">{{ sh.get('icon', '&#128193;') }}</span>
         <span class="chip" data-state="pending"><i aria-hidden="true"></i><span class="ctext">checking</span></span>
       </div>
-      <h2 class="name">share<span class="zone">.{{ rp_box_name }}.{{ rp_domain }}</span></h2>
-      <p class="desc">Samba file share &mdash; SMB, not HTTP. Connect to <code>\\share.{{ rp_box_name }}.{{ rp_domain }}\{{ samba_share_name }}</code>.</p>
+      <h2 class="name">share<span class="zone">.{{ zone }}</span></h2>
+      <p class="desc">Samba file share &mdash; SMB, not HTTP. Connect to <code>\\share.{{ zone }}\{{ samba_share_name }}</code>.</p>
       <div class="foot">
         <span class="stext">{{ samba_port }}/tcp</span>
-        <button class="copy" type="button" data-copy="\\share.{{ rp_box_name }}.{{ rp_domain }}\{{ samba_share_name }}" aria-label="Copy the SMB path of the share">copy</button>
+        <button class="copy" type="button" data-copy="\\share.{{ zone }}\{{ samba_share_name }}" aria-label="Copy the SMB path of the share">copy</button>
       </div>
     </article>
+{% endif %}
+      </div>
+    </section>
+{% endfor %}
   </main>
 
   <footer class="page">

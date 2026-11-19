@@ -1,0 +1,23 @@
+{#
+  Default settings for llama.cpp's chat UI (llama-server --ui-config-file).
+  The UI applies them ONCE, on a browser's first visit (empty localStorage);
+  browsers that already have settings keep theirs until "Reset to Default".
+
+  mcpServers: the homelab's MCP endpoints, preconfigured for everyone. The UI
+  stores this setting as a JSON *string* (a list of entries), and each entry's
+  `headers` is itself a JSON string - hence the nested tojson.
+
+  NOTE: these defaults are served to anyone who opens the chat page, so the
+  bearer token below is readable by the whole LAN (decided 2026-11-19: the MCP
+  servers are shared with everyone on the LAN).
+#}
+{% set auth = {"Authorization": "Bearer " ~ mcp_auth_token} | tojson %}
+{% set servers = [
+  {"id": "homelab-web-search", "displayName": "Web search (SearXNG)",
+   "url": "http://mcp-search." ~ rp_box_name ~ "." ~ rp_domain ~ "/mcp",
+   "enabled": true, "headers": auth, "useProxy": false},
+  {"id": "homelab-browser", "displayName": "Browser (Playwright)",
+   "url": "http://mcp-browser." ~ rp_box_name ~ "." ~ rp_domain ~ "/mcp",
+   "enabled": true, "headers": auth, "useProxy": false}
+] %}
+{{ {"mcpServers": servers | tojson} | tojson }}

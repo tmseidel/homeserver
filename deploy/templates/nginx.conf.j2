@@ -35,6 +35,16 @@ http {
         ''      close;
     }
 
+    # Browser-based MCP clients (llama.cpp's chat UI) call the MCP subdomains
+    # cross-origin. Only these origins get CORS headers; for any other Origin
+    # the value is empty and nginx omits the header -> the browser refuses.
+    map $http_origin $mcp_cors_origin {
+        default "";
+{% for o in mcp_cors_origins %}
+        "{{ o }}" $http_origin;
+{% endfor %}
+    }
+
     # ---- apex: the homelab entry page (also the default_server fallback) ----
     server {
         listen 80 default_server;
@@ -50,10 +60,12 @@ http {
         # args are dropped), so this single GET-only endpoint is the only part of
         # the Arcane API reachable without a login — it cannot mutate anything.
         # 0 = Arcane's built-in "Local Docker" environment (the socket on this box).
+        # Arcane v3 renamed /api/environments/{id} to /api/agents/{id}; the
+        # response (data[].labels/state/status) is unchanged.
         location = /api/containers {
             limit_except GET { deny all; }
             set $arcane_upstream "http://{{ rp_subdomains['container'] }}";
-            proxy_pass $arcane_upstream/api/environments/0/containers?limit=200;
+            proxy_pass $arcane_upstream/api/agents/0/containers?limit=200;
             proxy_set_header X-API-Key "{{ arcane_api_key }}";
             proxy_set_header Host $host;
             proxy_set_header X-Real-IP $remote_addr;
@@ -74,8 +86,8 @@ http {
         listen [::]:80;
         server_name {{ sub }}.{{ rp_box_name }}.{{ rp_domain }};
         set $upstream "http://{{ upstream }}";
-{% if sub == 'agent' %}
-        # Hermes' OpenAI-compatible API server. Two things matter here:
+{% if sub in ['agent', 'llm'] %}
+        # OpenAI-compatible API servers (Hermes, llama.cpp). Two things matter here:
         #  - SSE streaming (chat completions) must not be buffered, or answers
         #    arrive in one lump after the last tool call;
         #  - the API also carries WebSocket endpoints (/v1/browser-control/ws),
@@ -91,8 +103,59 @@ http {
             proxy_set_header Connection $connection_upgrade;
             proxy_buffering off;
             proxy_cache off;
-            proxy_read_timeout 600s;
-            proxy_send_timeout 600s;
+            # A 64k-token prompt takes minutes to prefill on this box before the
+            # first byte comes back (non-streaming: before ANY byte).
+            proxy_read_timeout 1800s;
+            proxy_send_timeout 1800s;
+            add_header X-Accel-Buffering no;
+        }
+{% elif sub in ['mcp-search', 'mcp-browser'] %}
+        # MCP servers for agents (Streamable HTTP on /mcp). Playwright MCP has
+        # no auth at all and an arbitrary-code tool, so NOTHING passes without
+        # the shared bearer token; mcp-searxng re-checks the same token itself.
+        # The header is forwarded untouched. SSE responses must stream.
+        #
+        # CORS: the browser sends a preflight OPTIONS *without* the token, so
+        # it is answered here, before the token check. add_header inside an
+        # `if` replaces the outer ones, hence the repetition (the 401 needs the
+        # CORS headers too, or the browser only reports "Failed to fetch").
+{% set cors %}
+                add_header Access-Control-Allow-Origin $mcp_cors_origin always;
+                add_header Access-Control-Allow-Methods "GET, POST, DELETE, OPTIONS" always;
+                add_header Access-Control-Allow-Headers "Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID" always;
+                add_header Access-Control-Expose-Headers "Mcp-Session-Id, Mcp-Protocol-Version, WWW-Authenticate" always;
+                add_header Vary Origin always;
+{% endset %}
+        location / {
+            if ($request_method = OPTIONS) {
+{{ cors }}                add_header Access-Control-Max-Age 600 always;
+                return 204;
+            }
+            if ($http_authorization != "Bearer {{ mcp_auth_token }}") {
+{{ cors }}                add_header WWW-Authenticate 'Bearer realm="{{ sub }}"' always;
+                return 401;
+            }
+            # nginx owns CORS for these endpoints; drop any upstream copies so
+            # the browser never sees a duplicated (= invalid) header.
+            proxy_hide_header Access-Control-Allow-Origin;
+            proxy_hide_header Access-Control-Allow-Methods;
+            proxy_hide_header Access-Control-Allow-Headers;
+            proxy_hide_header Access-Control-Expose-Headers;
+            proxy_hide_header Access-Control-Allow-Credentials;
+            proxy_hide_header Access-Control-Max-Age;
+            proxy_hide_header Vary;
+{{ cors | replace('                ', '            ') }}            proxy_pass $upstream;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_buffering off;
+            proxy_cache off;
+            # Browser sessions sit idle between agent steps.
+            proxy_read_timeout 3600s;
+            proxy_send_timeout 3600s;
             add_header X-Accel-Buffering no;
         }
 {% elif sub == 'automation' %}

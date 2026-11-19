@@ -10,7 +10,7 @@
 # sibling file secrets.yml (ansible-vault encrypted, committed):
 #
 #   group_vars/all/vars.yml      this file — every non-secret setting
-#   group_vars/all/secrets.yml   the 17 credentials, vaulted
+#   group_vars/all/secrets.yml   the 19 credentials, vaulted
 #   ../secrets.example.yml       plaintext template documenting each credential
 #
 # Do NOT re-declare any of them here "as a default": files in this directory
@@ -58,53 +58,73 @@ rp_http_port: 80
 rp_subdomains:
   doc: paperless:8000
   auth: authentik:9000
-  hermes: hermes:9119
   agent: hermes:8642
   kb: outline:3000
   pdf: stirling:8080
   automation: windmill-server:8000
   dns: "{{ rp_box_ip }}:{{ pihole_port_http }}"   # host networking, see below
   container: arcane:3552
+  llm: llm:8080
+  search: searxng:8080
+  mcp-search: mcp-searxng:3000
+  mcp-browser: playwright:8931
 # Description shown on the apex index page (keys must match rp_subdomains).
 rp_labels:
   doc: "Paperless-ngx — document management (imports from the Samba consume folder)"
   auth: "Authentik — identity provider / SSO (OIDC)"
-  hermes: "Hermes Agent — dashboard"
-  agent: "Hermes Agent — OpenAI-compatible API (Base URL /v1, Bearer hermes_api_key)"
+  agent: "Hermes Agent — OpenAI-compatible API"
   kb: "Outline — team wiki"
   pdf: "Stirling PDF — PDF toolkit (merge/split/OCR/convert)"
   automation: "Windmill — workflow engine / script runner"
   dns: "Pi-hole — DNS sinkhole + ad blocking"
   container: "Arcane — Docker management UI"
+  llm: "llama.cpp — local LLM, OpenAI-compatible API (Base URL /v1) + chat UI"
+  search: "SearXNG — private metasearch (no tracking, no API keys)"
+  mcp-search: "MCP for agents — web search (SearXNG) + page reader"
+  mcp-browser: "MCP for agents — headless browser (Playwright)"
 # Icon + health source for the cards on the apex entry page. Keys must match
 # rp_subdomains — plus `share`, which is deliberate: Samba is not proxied, but
 # its container is checked like every other one. `service` is the COMPOSE service
 # name whose container the page looks up (container name
 # <compose_project>-<service>, matched on the com.docker.compose.service label of
 # the live container list Arcane returns). `icon` is any emoji/short string.
+# `group` = the section (one of rp_groups) the card is listed under.
+# API endpoints (no page to open): `api` = the path a client points at — the
+# card is then not a link, it shows that endpoint and copies its full URL —
+# and `auth` = what the client must send.
+rp_groups:
+  - Apps
+  - AI & web
+  - Infrastructure
 rp_services:
-  doc:        { icon: "📄", service: paperless }
-  auth:       { icon: "🔐", service: authentik }
-  hermes:     { icon: "🤖", service: hermes }
-  agent:      { icon: "🔌", service: hermes }
-  kb:         { icon: "📚", service: outline }
-  pdf:        { icon: "🧾", service: stirling }
-  automation: { icon: "⚙️", service: windmill-server }
-  dns:        { icon: "🛡️", service: pihole }
-  container:  { icon: "🐳", service: arcane }
-  share:      { icon: "📁", service: samba }
+  doc:         { icon: "📄", service: paperless, group: Apps }
+  kb:          { icon: "📚", service: outline, group: Apps }
+  pdf:         { icon: "🧾", service: stirling, group: Apps }
+  automation:  { icon: "⚙️", service: windmill-server, group: Apps }
+  share:       { icon: "📁", service: samba, group: Apps }
+  llm:         { icon: "🧠", service: llm, group: "AI & web" }
+  search:      { icon: "🔎", service: searxng, group: "AI & web" }
+  agent:       { icon: "🔌", service: hermes, group: "AI & web", api: /v1, auth: "Bearer hermes_api_key" }
+  mcp-search:  { icon: "🧭", service: mcp-searxng, group: "AI & web", api: /mcp, auth: "Bearer mcp_auth_token" }
+  mcp-browser: { icon: "🌐", service: playwright, group: "AI & web", api: /mcp, auth: "Bearer mcp_auth_token" }
+  auth:        { icon: "🔐", service: authentik, group: Infrastructure }
+  dns:         { icon: "🛡️", service: pihole, group: Infrastructure }
+  container:   { icon: "🐳", service: arcane, group: Infrastructure }
 # Names Pi-hole resolves to rp_box_ip (the apex name is added by the template).
 # `share` is included on purpose: SMB is not proxied, it resolves straight here.
 rp_dns_names:
   - doc
   - auth
-  - hermes
   - agent
   - kb
   - pdf
   - automation
   - dns
   - container
+  - llm
+  - search
+  - mcp-search
+  - mcp-browser
   - share
 # Names Pi-hole answers with the ROUTER's address (pihole_dhcp_router) instead of
 # the box's. `fritz.box` is a real public domain, so without a record here the
@@ -182,15 +202,12 @@ authentik_insecure: "false"   # set "true" only for an air-gapped/airgap test
 # ---- hermes agent -------------------------------------------------------------
 hermes_image: "nousresearch/hermes-agent:latest"
 hermes_port_api: 8642          # OpenAI-compatible API server (gated by env)
-hermes_port_dashboard: 9119
 # Where Hermes stores config/keys/sessions/skills (mounted to /opt/data).
 hermes_data_dir: "/opt/homelab/hermes"
 # Gateway (chat platforms) config lives in the mounted .env / config.yaml;
 # the model provider is configured inside Hermes itself (config.yaml / wizard).
 hermes_api_enabled: "true"
 hermes_api_host: "0.0.0.0"     # container-side; exposed only on bind_addr
-# Dashboard (set to "1" to enable the supervised web dashboard).
-hermes_dashboard: "0"
 # Hermes' model endpoint, OpenAI-compatible. Empty (default) renders nothing and
 # Hermes keeps whatever its own config.yaml/.env select — the `hermes model`
 # wizard writes those inside hermes_data_dir. Set the base URL here and the
@@ -293,7 +310,10 @@ restic_paths:
   # Arcane keeps its own state in a named volume; Docker prefixes named volumes
   # with the compose project, so the directory is <project>_arcane-data.
   - "/var/lib/docker/volumes/{{ compose_project }}_arcane-data"
-restic_excludes: []
+restic_excludes:
+  # The LLM weights (~22 GB) are re-downloadable — llama-server fetches them
+  # again on start — so they stay out of the snapshots.
+  - "{{ llm_models_dir }}"
 # Retention — same policy as the other restic jobs (30 daily / 8 weekly / 12 monthly).
 restic_retention_daily: 30
 restic_retention_weekly: 8
@@ -306,6 +326,66 @@ restic_cron_minute: "30"
 restic_cron_hour: "2"
 # Optional Uptime Kuma push monitor (status up/down + error message).
 restic_uptime_kuma_url: ""
+
+# ---- local LLM (llama.cpp on the RTX 3050 6GB) ---------------------------------
+# A MoE model on a 6 GB card: the attention/shared weights + KV cache live in
+# VRAM, the routed experts in system RAM (llama.cpp's --n-cpu-moe). Only ~3B of
+# the 35B parameters are active per token, so the CPU side stays usable.
+llm_enabled: true
+# NVIDIA driver branch from Ubuntu's archive. The prebuilt, Canonical-signed
+# kernel modules (linux-modules-nvidia-*) load with Secure Boot on (this box has
+# it enabled) — no DKMS build, no MOK enrolment.
+nvidia_driver_branch: "595-server-open"
+llm_image: "ghcr.io/ggml-org/llama.cpp:server-cuda"
+llm_port: 8085                   # host side (bind_addr); container listens on 8080
+llm_models_dir: "{{ homelab_root }}/llm/models"
+# Hugging Face repo:quant — downloaded into llm_models_dir on first start.
+# Qwen3.6-35B-A3B (Apache-2.0, 256K native context, hybrid attention -> small KV
+# cache). UD-Q4_K_XL = 22.4 GB; alternatives: UD-Q4_K_S (20.9 GB) for less RAM,
+# UD-Q5_K_XL (26.6 GB) for a little more quality.
+llm_hf_model: "unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_XL"
+# The model ID the endpoint reports on /v1/models (what clients put in "model").
+llm_alias: "qwen3.6-35b-a3b"
+llm_ctx_size: 65536
+# Expert layers kept in system RAM. Empty = let llama.cpp's --fit pick the split
+# that fills the free VRAM (recommended). Pin a number (e.g. 30) after tuning
+# with llama-bench if you want it fixed; lower = more on the GPU = faster.
+llm_n_cpu_moe: ""
+# VRAM --fit leaves free (MiB; llama.cpp default 1024). Benchmarked on the
+# RTX 3050 6GB, 64k ctx, 16k-token prompt (2026-11-19):
+#   default 1024: 4.7 GB VRAM, 24.3 tok/s gen, 243 tok/s prefill
+#   256 + load-mode none: 5.5 GB VRAM, 24.9 tok/s gen, 261 tok/s prefill
+#   pinned --n-cpu-moe 34 or 32: do not fit (context creation fails)
+# The compute buffers are allocated at load, so a long prompt does not grow it.
+llm_fit_target_mib: 256
+# "none" = read the model into RAM (faster with experts on the CPU);
+# "auto" = mmap (page cache, reclaimable, slightly slower).
+llm_load_mode: "none"
+# The i5-8600 has 6 cores without SMT: leave one to the rest of the stack.
+llm_threads: 5
+# Optional API key: `llm_api_key` in secrets.yml (NOT here, see the top of this
+# file). Unset/empty = keyless, reachable from the LAN through nginx.
+
+# ---- web search + browsing for agents (MCP) ----------------------------------
+# SearXNG: self-hosted metasearch (queries Google/Bing/DDG/... itself, no API
+# keys). Humans use its UI on `search`; agents go through the MCP servers.
+searxng_image: "searxng/searxng:latest"
+searxng_config_dir: "{{ homelab_root }}/searxng"
+# mcp-searxng (MIT): tools searxng_web_search + web_url_read (page -> Markdown)
+# over Streamable HTTP. https://github.com/ihor-sokoliuk/mcp-searxng
+mcp_searxng_image: "isokoliuk/mcp-searxng:latest"
+# Playwright MCP (Microsoft, Apache-2.0): a headless Chromium agents drive
+# (navigate, click, fill, snapshot). It has NO auth of its own and a tool that
+# runs arbitrary code in its container, so nginx gates both MCP endpoints with
+# `Authorization: Bearer <mcp_auth_token>` (secrets.yml) and the container sits
+# on its own network, away from the databases.
+playwright_mcp_image: "mcr.microsoft.com/playwright/mcp:latest"
+playwright_mem_limit_gib: 2
+# Browser origins allowed to call the MCP endpoints cross-origin (CORS in
+# nginx + mcp-searxng's Origin check). Agents outside a browser send no Origin
+# and need no entry. The token is still required either way.
+mcp_cors_origins:
+  - "http://llm.{{ rp_box_name }}.{{ rp_domain }}"
 
 # ---- misc ---------------------------------------------------------------------
 # Compose project name. It does NOT prefix the container names — every service in
