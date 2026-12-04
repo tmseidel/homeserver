@@ -311,7 +311,7 @@ restic_paths:
   # with the compose project, so the directory is <project>_arcane-data.
   - "/var/lib/docker/volumes/{{ compose_project }}_arcane-data"
 restic_excludes:
-  # The LLM weights (~22 GB) are re-downloadable — llama-server fetches them
+  # The LLM weights (~36 GB) are re-downloadable — llama-server fetches them
   # again on start — so they stay out of the snapshots.
   - "{{ llm_models_dir }}"
 # Retention — same policy as the other restic jobs (30 daily / 8 weekly / 12 monthly).
@@ -339,25 +339,58 @@ nvidia_driver_branch: "595-server-open"
 llm_image: "ghcr.io/ggml-org/llama.cpp:server-cuda"
 llm_port: 8085                   # host side (bind_addr); container listens on 8080
 llm_models_dir: "{{ homelab_root }}/llm/models"
-# Hugging Face repo:quant — downloaded into llm_models_dir on first start.
-# Qwen3.6-35B-A3B (Apache-2.0, 256K native context, hybrid attention -> small KV
-# cache). UD-Q4_K_XL = 22.4 GB; alternatives: UD-Q4_K_S (20.9 GB) for less RAM,
-# UD-Q5_K_XL (26.6 GB) for a little more quality.
-llm_hf_model: "unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_XL"
-# The model ID the endpoint reports on /v1/models (what clients put in "model").
-llm_alias: "qwen3.6-35b-a3b"
-llm_ctx_size: 65536
-# Expert layers kept in system RAM. Empty = let llama.cpp's --fit pick the split
-# that fills the free VRAM (recommended). Pin a number (e.g. 30) after tuning
-# with llama-bench if you want it fixed; lower = more on the GPU = faster.
-llm_n_cpu_moe: ""
-# VRAM --fit leaves free (MiB; llama.cpp default 1024). Benchmarked on the
-# RTX 3050 6GB, 64k ctx, 16k-token prompt (2026-11-19):
-#   default 1024: 4.7 GB VRAM, 24.3 tok/s gen, 243 tok/s prefill
-#   256 + load-mode none: 5.5 GB VRAM, 24.9 tok/s gen, 261 tok/s prefill
-#   pinned --n-cpu-moe 34 or 32: do not fit (context creation fails)
-# The compute buffers are allocated at load, so a long prompt does not grow it.
-llm_fit_target_mib: 256
+# The models llama-server offers, in router mode (templates/llm-models.ini.j2):
+# ONE model is loaded at a time (llm_models_max) — a request naming another
+# model unloads the current one and loads that one first (~10-30 s from NVMe,
+# longer on its very first use, when it is downloaded from Hugging Face into
+# llm_models_dir). Clients MUST send "model" (the `name` below); the router
+# answers 400 without it.
+#   name            model ID on /v1/models (what clients put in "model")
+#   hf              Hugging Face repo:quant
+#   ctx_size        context window
+#   n_cpu_moe       expert layers kept in system RAM. Empty = let llama.cpp's
+#                   --fit pick the split that fills the free VRAM (recommended).
+#                   Pin a number after tuning with llama-bench; lower = more on
+#                   the GPU = faster.
+#   fit_target_mib  VRAM --fit leaves free (llama.cpp default 1024)
+#   load_on_startup load it when the container starts (the default model)
+#   extra           optional: more preset keys (llama-server long options without
+#                   the dashes; negate flags with the `no-` prefix, e.g.
+#                   `no-op-offload: true`)
+llm_models:
+  # Qwen4-35B-A3B (Apache-2.0, released 2026-12-04): hybrid MoE, 35B total /
+  # 3B active, plus a 20B per-layer n-gram embedding table ("engram") and an
+  # MTP head; native 1M context. Only every 4th layer is full (sparse)
+  # attention with 2 KV heads, so 64k of context costs < 1 GB of q8_0 cache.
+  # Needs llama.cpp with the qwen4exp architecture (ggml-org/llama.cpp#33626;
+  # build 12973 has it) — pull the image when deploying.
+  # Unsloth UD-Q4_K_XL = two files: 24.7 GB model + 11.5 GB n-gram table
+  # (IQ4_NL). llama.cpp only reads table rows on demand (--lazy-mode) with
+  # mmap; with llm_load_mode "none" the whole 36 GB sits in RAM — fits the
+  # 64 GB box. --fit decides where the table goes (it cannot be overridden,
+  # see below).
+  # Benchmarked on the RTX 3050 6GB (llama.cpp b12973, 2026-12-04), 64k ctx,
+  # --fit with fit-target 256, load-mode none, reasoning off:
+  #   5.6 GB VRAM, 20.3 tok/s gen, 351 tok/s prefill (14k-token prompt)
+  # (Qwen3.6-35B-A3B on the same setup: 24.9 gen / 261 prefill.)
+  # Sampling per the model card (thinking mode); clients may override.
+  - name: "qwen4-35b-a3b"
+    hf: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL"
+    ctx_size: 65536
+    n_cpu_moe: ""
+    fit_target_mib: 256
+    load_on_startup: true
+    # No override-tensor (e.g. per_layer_token_embd=CPU) here: any override
+    # makes --fit abort, and everything lands on the GPU -> OOM.
+    extra:
+      temp: 1.0
+      top-p: 0.95
+      top-k: 20
+      min-p: 0.0
+# Models loaded at the same time. 1 on purpose: each model fills the 6 GB card
+# on its own; two would split it and both run slower (matters once a second
+# model is added to llm_models).
+llm_models_max: 1
 # "none" = read the model into RAM (faster with experts on the CPU);
 # "auto" = mmap (page cache, reclaimable, slightly slower).
 llm_load_mode: "none"

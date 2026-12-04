@@ -15,7 +15,7 @@ re-running is safe.
 | Hermes Agent  | 8642        | Agent + gateway. OpenAI-compatible API server on 8642 (its web dashboard is not used). |
 | Arcane        | 3552        | Docker management UI (Portainer alternative). First run: log in as `arcane`, password from `data/initial-admin-password` in its volume (see the container log). |
 | Stirling PDF  | 8081        | PDF toolkit (merge/split/OCR/convert). Login is ON: **admin/stirling** — change it. |
-| llama.cpp     | 8085        | Local LLM on the RTX 3050 6GB + RAM: Qwen3.6-35B-A3B, 64k context, OpenAI-compatible API + chat UI. See *Local LLM*. |
+| llama.cpp     | 8085        | Local LLM on the RTX 3050 6GB + RAM: Qwen4-35B-A3B, 64k context, OpenAI-compatible API + chat UI. See *Local LLM*. |
 | SearXNG       | —           | Private metasearch (Google/Bing/DDG/… queried by the box, no API keys). UI on `search`. |
 | MCP: web search | —         | `mcp-searxng`: search + page reader (URL → Markdown) for agents. See *Web search & browsing for agents*. |
 | MCP: browser  | —           | Playwright MCP: headless Chromium agents can drive. Bearer-token gated. |
@@ -342,32 +342,55 @@ through nginx. A sandboxed backend (`terminal.backend: docker`) is the next step
 
 ## Local LLM (llama.cpp)
 
-A general-purpose model for the LAN, served by `llama-server` (image
-`ghcr.io/ggml-org/llama.cpp:server-cuda`) as the `llm` service:
+Local models for the LAN, served by `llama-server` (image
+`ghcr.io/ggml-org/llama.cpp:server-cuda`) as the `llm` service, in **router
+mode**: one server offers every model in `llm_models` and loads the one a request
+names (the `model` field). Only one model is loaded at a time (`llm_models_max`).
+A request for the other model unloads the current one first, which takes roughly
+10–30 s. So if two clients use different models at the same time, they keep
+pushing each other out. Requests without `model` are rejected with 400.
 
-- **Model:** [Qwen3.6-35B-A3B](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF),
-  Unsloth's `UD-Q4_K_XL` quant (22.4 GB, Apache-2.0), **64k context**
-  (`llm_ctx_size`; the model supports 256K natively). It is a Mixture-of-Experts
-  model: 35B parameters in total, ~3B active per token. That is what makes it fit
-  a **6 GB** card: attention, shared weights and the KV cache sit on the GPU, the
-  routed experts in system RAM. Its hybrid attention (only every 4th layer keeps a
-  full KV cache) keeps 64k of context small — and the cache is q8_0 on top.
+- **Model** (`llm_models`, rendered to the presets in `templates/llm-models.ini.j2`):
+  `qwen4-35b-a3b` (loaded at startup):
+  [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF),
+  Unsloth's `UD-Q4_K_XL` quant (36.2 GB in two files, Apache-2.0). It is a
+  Mixture-of-Experts model: 35B parameters in total, ~3B active per token, plus
+  a 20B n-gram embedding table (the second file, 11.5 GB) that is only looked
+  up, never computed on, so it stays in RAM. Only every 4th layer keeps a full
+  KV cache, which keeps 64k of context small. Sampling defaults follow the
+  model card (temperature 1.0, top-p 0.95, top-k 20); thinking depth is set
+  per request with `reasoning_effort` (`off`, `low`, `high`, `xhigh`). It needs
+  a llama.cpp build with Qwen4 support (`qwen4exp`), so pull the image when
+  deploying it.
+
+  It uses **64k context** (`ctx_size`). The MoE design is what makes it fit a
+  **6 GB** card: attention, shared weights and the KV cache sit on the GPU, the
+  routed experts in system RAM. The cache is q8_0. More models can be added to
+  `llm_models`; the router then swaps between them on demand.
 - **GPU/RAM split:** llama.cpp's `--fit` (on by default) picks how many expert
-  layers move to RAM so the rest fills the free VRAM with a 1 GiB margin. Pin it
-  with `llm_n_cpu_moe` once you have benchmarked it (`docker exec homelab-llm
-  llama-bench …`); lower = more on the GPU = faster.
-- **Memory:** ~22 GB of RAM for the weights (page cache, shared with nothing
-  else) on top of the ~6 GB the rest of the stack uses. Expect roughly
-  10–20 tokens/s generation on this box; prefilling a full 64k prompt takes
-  minutes, hence nginx's 30-minute timeouts on this subdomain.
-- **First start:** the weights are downloaded from Hugging Face into
-  `llm_models_dir` (`/opt/homelab/llm/models`); the healthcheck allows an hour for
-  that. The directory is excluded from the restic backup — it is re-downloadable.
-- **Use it:** chat UI at `http://llm.<box>.<domain>`, API base URL
-  `http://llm.<box>.<domain>/v1`, model `qwen3.6-35b-a3b` (`llm_alias`). Keyless
-  unless `llm_api_key` is set in `secrets.yml`. To make it Hermes' model, set
-  `hermes_model_base_url: "http://llm:8080/v1"` and
-  `hermes_model_name: "qwen3.6-35b-a3b"`.
+  layers move to RAM so the rest fills the free VRAM, leaving `fit_target_mib`
+  free. Pin it per model with `n_cpu_moe` once you have benchmarked it
+  (`docker exec homelab-llm llama-bench …`); lower = more on the GPU = faster.
+- **Memory:** the loaded model's weights (~36 GB of RAM with `llm_load_mode:
+  none`, n-gram table included) on top of the ~6 GB the rest of the stack uses;
+  unloading the model frees them. Measured on this box: ~20 tokens/s
+  generation, ~350 tokens/s prefill, 5.6 GB VRAM. Prefilling a full 64k prompt
+  still takes minutes,
+  hence nginx's 30-minute timeouts on this subdomain.
+- **First use:** a model's weights are downloaded from Hugging Face into
+  `llm_models_dir` (`/opt/homelab/llm/models`) on its first load — for the
+  startup model on the first container start. The directory (~36 GB) is
+  excluded from the restic backup because it is re-downloadable. Removing a
+  model from `llm_models` does not delete its weights; remove its
+  `models--<org>--<repo>` directory there by hand.
+- **Use it:** chat UI at `http://llm.<box>.<domain>` (pick the model in its
+  model selector), API base URL `http://llm.<box>.<domain>/v1`, model
+  `qwen4-35b-a3b`; `GET /models` shows whether it is loaded. Keyless unless
+  `llm_api_key` is set in `secrets.yml`. To make it Hermes' model, set
+  `hermes_model_base_url: "http://llm:8080/v1"` and `hermes_model_name` to its
+  name.
+- **Adding a model:** append an entry to `llm_models` and re-run the playbook
+  (the container restarts to read the new presets).
 - **Text only:** `--no-mmproj` keeps the vision projector (~0.9 GB) off the
   6 GB card. Drop that line in the compose template for image input.
 

@@ -1,0 +1,36 @@
+{#
+  Model presets for llama-server's router mode (--models-preset). One section
+  per entry of llm_models; the section name is the model ID clients send in
+  "model". Keys are llama-server's long options without the dashes. Options
+  shared by all models stay on the command line (docker-compose.yml.j2) — the
+  command line wins over this file, so nothing per-model may be set there.
+#}
+; Rendered by Ansible from templates/llm-models.ini.j2 — edit llm_models in
+; group_vars/all/vars.yml instead.
+version = 1
+
+[*]
+; The weights live in LLAMA_CACHE (llm_models_dir): without this, every model
+; downloaded there would show up a second time under its repo:quant name.
+dedup-cache-models = true
+{% for m in llm_models %}
+
+[{{ m.name }}]
+hf-repo = {{ m.hf }}
+ctx-size = {{ m.ctx_size }}
+{% if m.n_cpu_moe | default('') | string | length > 0 %}
+; Pinned split: every layer on the GPU, the routed experts of the first N
+; layers back in RAM.
+n-gpu-layers = 999
+n-cpu-moe = {{ m.n_cpu_moe }}
+{% else %}
+; No n-gpu-layers / n-cpu-moe on purpose: --fit (on by default) only tunes what
+; is left unset, and moves experts to RAM until the model + KV cache fit the
+; free VRAM with this margin left over.
+fit-target = {{ m.fit_target_mib | default(1024) }}
+{% endif %}
+{% for key, value in (m.extra | default({})).items() %}
+{{ key }} = {{ (value | string | lower) if value is sameas true or value is sameas false else value }}
+{% endfor %}
+load-on-startup = {{ 'true' if m.load_on_startup | default(false) else 'false' }}
+{% endfor %}

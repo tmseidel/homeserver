@@ -372,6 +372,13 @@
         mode: "0644"
       notify: restart llm
 
+    - name: Render the llama.cpp model presets (router mode, one section per model)
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../templates/llm-models.ini.j2"
+        dest: "{{ homelab_root }}/llm/models.ini"
+        mode: "0644"
+      notify: restart llm
+
     - name: Render the nginx reverse proxy configuration
       # 0640: the rendered file carries the Arcane API key (the /api/containers
       # location), so it is no longer world-readable like the rest of the state.
@@ -833,8 +840,9 @@
           - "   The API server is usable right away: http://agent.{{ rp }}/v1, Bearer"
           - "   hermes_api_key, model 'hermes-agent' (bots need 'hermes gateway setup')."
           - ""
-          - "4b) Local LLM (http://llm.{{ rp }}, API http://llm.{{ rp }}/v1, model '{{ llm_alias }}'):"
-          - "   {{ 'running — the first start downloads the model (~22 GB): docker logs -f homelab-llm' if llm_gpu_ready else 'NOT started yet: reboot the box once (NVIDIA driver) and re-run the playbook.' }}"
+          - "4b) Local LLM (http://llm.{{ rp }}, API http://llm.{{ rp }}/v1), one model loaded at a time, picked per request:"
+          - "   models: {{ llm_models | map(attribute='name') | join(', ') }}"
+          - "   {{ 'running — a model is downloaded on its first load (~36 GB): docker logs -f homelab-llm' if llm_gpu_ready else 'NOT started yet: reboot the box once (NVIDIA driver) and re-run the playbook.' }}"
           - ""
           - "4c) Web search + browser for agents (MCP, Streamable HTTP, header 'Authorization: Bearer <mcp_auth_token>'):"
           - "     http://mcp-search.{{ rp }}/mcp   (search + page reader)    http://mcp-browser.{{ rp }}/mcp   (headless Chromium)"
@@ -882,8 +890,9 @@
       changed_when: true
 
     - name: restart llm
-      # Reads --ui-config-file at startup only. Reloading the model takes
-      # about a minute; skipped while the container is not running.
+      # Reads --ui-config-file and the model presets at startup only.
+      # Reloading the startup model takes about a minute; skipped while the
+      # container is not running.
       ansible.builtin.shell: |
         docker ps --filter name=homelab-llm --filter status=running -q | grep -q . \
           && docker restart homelab-llm || true

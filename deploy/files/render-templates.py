@@ -97,7 +97,8 @@ env = jinja2.Environment(
 )
 
 for name in ("nginx.conf.j2", "nginx-index.html.j2", "docker-compose.yml.j2", "restic-env.j2",
-             "searxng-settings.yml.j2", "llm-ui-config.json.j2"):
+             "searxng-settings.yml.j2", "llm-ui-config.json.j2",
+             "llm-models.ini.j2"):
     text = env.get_template(name).render(**ctx)
     target = out / name.replace(".j2", "")
     target.write_text(text)

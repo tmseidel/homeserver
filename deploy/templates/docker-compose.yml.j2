@@ -473,6 +473,9 @@ services:
       # in-app AI features lose the private endpoint again. Remove it together
       # with the local-model usage, not on its own.
       ALLOW_PRIVATE_AI_BASE_URLS: "true"
+      # Same SSRF guard for MCP server URLs: lets the AI features reach MCP
+      # servers on the LAN / compose network (e.g. the local search MCP).
+      ALLOW_PRIVATE_MCP_SERVER_URLS: "true"
     ports:
       - "{{ bind_addr }}:{{ windmill_port }}:8000"
     volumes:
@@ -763,11 +766,13 @@ services:
 
   # =====================================================================
   #  llama.cpp server  —  local LLM on the RTX 3050 (6 GB) + system RAM
-  #  OpenAI-compatible API on /v1, built-in chat UI on /. The model is
-  #  pulled from Hugging Face on first start (~22 GB, see the healthcheck's
-  #  start_period). Rendered only once the host's NVIDIA driver answers
-  #  (the playbook checks nvidia-smi): a GPU reservation on a box without a
-  #  driver fails `compose up` for the whole stack.
+  #  OpenAI-compatible API on /v1, built-in chat UI on /. Router mode: one
+  #  server offers every model of llm_models (templates/llm-models.ini.j2)
+  #  and loads the one a request names, llm_models_max at a time. Each model
+  #  is pulled from Hugging Face on its first load. Rendered only once the
+  #  host's NVIDIA driver answers (the playbook checks nvidia-smi): a GPU
+  #  reservation on a box without a driver fails `compose up` for the whole
+  #  stack.
   # =====================================================================
   llm:
     image: {{ llm_image }}
@@ -780,32 +785,21 @@ services:
       - "0.0.0.0"
       - --port
       - "8080"
-      - -hf
-      - "{{ llm_hf_model }}"
-      - --alias
-      - "{{ llm_alias }}"
-      - --ctx-size
-      - "{{ llm_ctx_size }}"
+      # No model here: that is what puts llama-server in router mode. Per-model
+      # options (repo, context, GPU/RAM split) live in the preset file — the
+      # command line below would override them, so it only carries what every
+      # model shares; each model instance inherits it.
+      - --models-preset
+      - /config/models.ini
+      - --models-max
+      - "{{ llm_models_max }}"
       # One slot: the whole context belongs to one request (more slots split it).
       - --parallel
       - "1"
-{% if llm_n_cpu_moe | string | length > 0 %}
-      # Pinned split: every layer on the GPU, the routed experts of the first
-      # N layers back in RAM.
-      - --n-gpu-layers
-      - "999"
-      - --n-cpu-moe
-      - "{{ llm_n_cpu_moe }}"
-{% else %}
-      # No -ngl / --n-cpu-moe on purpose: llama.cpp's --fit (on by default)
-      # only tunes what the user left unset, and moves experts to RAM until
-      # the model + KV cache fit the free VRAM with this margin left over.
-      - --fit-target
-      - "{{ llm_fit_target_mib }}"
-{% endif %}
       # Read the whole model into RAM instead of mmap: llama.cpp warns that
       # CPU-side expert tensors with mmap are slower (measured: ~5-9% here).
-      # Costs ~22 GB of non-reclaimable RAM instead of page cache.
+      # Costs the loaded model's size (~36 GB) in non-reclaimable RAM
+      # instead of page cache; unloading a model frees it.
       - --load-mode
       - "{{ llm_load_mode }}"
       - --flash-attn
@@ -836,6 +830,7 @@ services:
     volumes:
       - {{ llm_models_dir }}:/models
       - {{ homelab_root }}/llm/ui-config.json:/config/ui-config.json:ro
+      - {{ homelab_root }}/llm/models.ini:/config/models.ini:ro
     deploy:
       resources:
         reservations:
@@ -848,8 +843,9 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      # The first start downloads ~22 GB before /health answers.
-      start_period: 60m
+      # The router answers /health right away; the startup model loads (and
+      # on the very first start downloads, ~36 GB) behind it.
+      start_period: 5m
 {% endif %}
 
 # =====================================================================
