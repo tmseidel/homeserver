@@ -821,6 +821,11 @@ services:
       # (templates/llm-ui-config.json.j2). Applied once per browser.
       - --ui-config-file
       - /config/ui-config.json
+      # Llama Chat in b12973 hides agent mode (tools + MCP servers) unless the
+      # server enables it (b12648 did not need this). --ui-agent turns it on
+      # for what runs in the browser only — the browser calls the homelab MCP
+      # servers itself; no server-side tools, no MCP proxy.
+      - --ui-agent
 {% if llm_api_key | default('') %}
       - --api-key
       - "{{ llm_api_key }}"
